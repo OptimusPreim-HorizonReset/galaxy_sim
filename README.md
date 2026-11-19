@@ -11,11 +11,15 @@ Live demo here: https://galaxym.ovh
 
 1.  Start the development server: `npm run dev`
 2.  Open your browser and navigate to `http://127.0.0.1:5174/`
+3.  Build for production: `npm run build`
+4.  Run the star-formation checks: `node --test tests/starFormation.test.js`
 
 
 ## Features
 
 -   Simulation of thousands of particles that reproduce gravity to simulate galaxies
+
+-   Persistently compressed gas groups can form stellar particles. Remaining gas is redistributed into nearby diffuse gas particle splits, preserving total mass, momentum, and the fixed particle budget. Young stars exert short-lived radial fusion feedback on nearby gas. Universe-mode events represent proto-galaxies at that mode's coarser scale.
     
 
 -   A menu to change the settings of the simulation (like the graphics settings, the number of particles, the interaction rate...)

@@ -1,4 +1,5 @@
 import { SIMULATION_TYPE } from '../config/constants.js';
+import { DEFAULT_UNIVERSE_GAS_FRACTION } from '../config/starFormation.js';
 import {
     BH_MSUN6_PER_FORCE,
     KLY_PER_UNIT,
@@ -552,6 +553,51 @@ export function createGUI(app) {
             onChange: (v) => { controller.gasFraction = v / 100; }
         });
     }
+    el('div', 'sp-group-title', simulationAdvanced).textContent = 'Star formation';
+    addToggle(simulationAdvanced, {
+        label: 'Enable gas-to-star formation',
+        value: controller.starFormationEnabled,
+        onChange: (v) => {
+            controller.starFormationEnabled = v;
+            if (v && type === SIMULATION_TYPE.UNIVERSE && controller.gasFraction <= 0) {
+                controller.gasFraction = DEFAULT_UNIVERSE_GAS_FRACTION;
+                app.restartSimulation();
+            }
+        }
+    });
+    addSlider(simulationAdvanced, {
+        label: 'Formation density threshold', min: 1, max: 100, step: 1,
+        value: controller.starFormationDensityThreshold,
+        title: 'Sampled gas-neighbor count required for a persistent compressed cloud',
+        onChange: (v) => { controller.starFormationDensityThreshold = v; }
+    });
+    addSlider(simulationAdvanced, {
+        label: 'Cloud persistence (Myr)', min: 0, max: 1000, step: 5,
+        value: controller.starFormationHoldMyr,
+        title: 'How long a gas group must remain dense before forming stars',
+        onChange: (v) => { controller.starFormationHoldMyr = v; }
+    });
+    addSlider(simulationAdvanced, {
+        label: 'Star mass efficiency (%)', min: 20, max: 80, step: 1,
+        value: controller.starFormationEfficiency * 100,
+        title: 'Share of the compressed particle group converted to star particles',
+        onChange: (v) => { controller.starFormationEfficiency = v / 100; }
+    });
+    addSlider(simulationAdvanced, {
+        label: 'Fusion pressure', min: 0, max: 10, step: 0.05,
+        value: controller.fusionPressure,
+        title: 'Moderate, short-lived radial feedback summed per young-star mass unit onto nearby gas',
+        onChange: (v) => { controller.fusionPressure = v; sync(); }
+    });
+    addSlider(simulationAdvanced, {
+        label: 'Fusion feedback duration (Myr)', min: 0, max: 1000, step: 5,
+        value: controller.fusionFeedbackDurationMyr,
+        title: 'How long a new star keeps pushing nearby gas away',
+        onChange: (v) => { controller.fusionFeedbackDurationMyr = v; sync(); }
+    });
+    if (type === SIMULATION_TYPE.UNIVERSE) {
+        addNote(simulationAdvanced, 'Universe events represent proto-galaxies at this simulation scale.');
+    }
     addNote(simulationAdvanced, '* applied on the next restart');
     if (isGalaxyMode) {
         addNote(simulation, 'Scale: 1 particle ≈ 5×10⁵ M☉, Milky Way preset ≈ 100 kly across');
@@ -652,7 +698,7 @@ export function createGUI(app) {
     }
     addSlider(graphicsAdvanced, {
         label: 'Fluid neighbor target', min: 1, max: 32, step: 1, value: controller.gasFluidNeighbors,
-        title: 'Each cloud grows until it covers this many neighbors: higher = smoother, mistier fluid',
+        title: 'Gas only: each gas cloud grows until it covers this many neighbors; higher = smoother, mistier gas',
         onChange: (v) => { controller.gasFluidNeighbors = v; }
     });
     addSlider(graphicsAdvanced, {

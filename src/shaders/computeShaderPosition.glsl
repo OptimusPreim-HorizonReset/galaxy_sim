@@ -1,5 +1,8 @@
 #define delta ( 1.0 / 30.0 )
 
+uniform float uFusionAgeStep;
+uniform float uFusionDurationMyr;
+
 void main() {
 
     vec2 uv = gl_FragCoord.xy / resolution.xy;
@@ -15,6 +18,13 @@ void main() {
         pos += vel * delta;
     }
 
-    // Output the positions and isDarkMatter in the output color
-    gl_FragColor = vec4( pos, tmpPos.w);
+    float role = tmpPos.w;
+    if ( role > 0.1 && role < 0.5 ) {
+        float strength = clamp( ( role - 0.1 ) / 0.39
+            - uFusionAgeStep / max( uFusionDurationMyr, 1e-4 ), 0.0, 1.0 );
+        role = strength > 0.0 ? 0.1 + 0.39 * strength : 0.0;
+    }
+
+    // Output the positions and particle role.
+    gl_FragColor = vec4( pos, role );
 }

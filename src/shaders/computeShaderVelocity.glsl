@@ -10,6 +10,9 @@ uniform float uSoftening;
 uniform float uStickiness;
 uniform float uStickyRadius;
 uniform float uGasPressure;
+uniform float uFusionPressure;
+uniform sampler2D uFusionSourceIds;
+uniform float uFusionSourceCount;
 uniform float uHaloGM;
 uniform float uHaloRMax;
 // Number of dark matter halos: 1 in single-galaxy mode (centered on the
@@ -31,6 +34,7 @@ uniform sampler2D uHaloProfile;
 const float width = resolution.x;
 const float height = resolution.y;
 const float HALO_TABLE_SIZE = 256.0;
+const float MAX_FUSION_SOURCES = 64.0;
 
 // Fraction of the dark matter halo mass enclosed within radius r.
 // The Einasto profile is precomputed on the CPU into a 256x1 lookup texture
@@ -59,9 +63,8 @@ void main()	{
 
     float accColor = tmpVel.w;
 
-    // The position w component flags gas particles (1.0, sticky particle
-    // model) and black holes (2.0). Universe-mode gas is the intergalactic
-    // medium, galaxy-mode gas the interstellar clouds - same model.
+    // Position w flags gas (1.0), black holes (2.0), and young stars (0.1-0.5).
+    // Young stars remain ordinary-mass, non-gas particles.
     bool isGas = uGasMode > 0.5 && tmpPos.w > 0.5 && tmpPos.w < 1.5;
 
     // Initialize the acceleration to zero
@@ -164,6 +167,37 @@ void main()	{
                 // Galaxy-mode stars: local density (neighbors of any kind),
                 // used by the volumetric star rendering to size the splats
                 neighborCount += 1.0;
+            }
+
+        }
+    }
+
+    // Young-star feedback is evaluated against a compact list rather than the
+    // interaction-rate sample above, so it remains active at every mode's
+    // coarse gravitational sampling rate. Ordinary particles have equal mass:
+    // each source entry contributes one stellar mass unit to nearby gas.
+    if ( isGas && uFusionSourceCount > 0.5 ) {
+        float fusionRadius = max( 2.0 * uStickyRadius, 1e-4 );
+        for ( int s = 0; s < 64; s++ ) {
+            if ( float( s ) >= uFusionSourceCount ) break;
+            vec4 sourceInfo = texture2D(
+                uFusionSourceIds,
+                vec2( ( float( s ) + 0.5 ) / MAX_FUSION_SOURCES, 0.5 )
+            );
+            float sourceIndex = sourceInfo.r;
+            vec2 sourcePixel = vec2( mod( sourceIndex, width ), floor( sourceIndex / width ) );
+            vec4 sourcePosition = texture2D( texturePosition, ( sourcePixel + 0.5 ) / resolution.xy );
+            if ( sourcePosition.w <= 0.1 || sourcePosition.w >= 0.5 ) continue;
+
+            vec3 dStar = sourcePosition.xyz - pos;
+            float distanceSq = dot( dStar, dStar );
+            if ( distanceSq > 0.0 && distanceSq < fusionRadius * fusionRadius ) {
+                float dist = sqrt( distanceSq );
+                float strength = clamp( ( sourcePosition.w - 0.1 ) / 0.39, 0.0, 1.0 );
+                float falloff = 1.0 - dist / fusionRadius;
+                float gasMassUnits = 1.0;
+                acceleration -= uFusionPressure * sourceInfo.g / gasMassUnits
+                    * strength * falloff * falloff * ( dStar / dist );
             }
         }
     }

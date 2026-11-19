@@ -13,6 +13,7 @@ import {
     SIMULATION_TYPE
 } from './config/constants.js';
 import { applyPhysicsDefaults, createBootPreset, createPreset } from './config/presets.js';
+import { applyStarFormationDefaults } from './config/starFormation.js';
 import { timeStepToMyrPerSec, universeTimeStepToMyrPerSec } from './config/units.js';
 import { clearSimulationSettings, loadSimulationSettings, saveSimulationSettings } from './config/storage.js';
 import { createEnvironment } from './rendering/environment.js';
@@ -20,6 +21,7 @@ import { GasFluid } from './rendering/gasFluid.js';
 import { createComposer, updateMotionBlurPasses } from './rendering/postprocessing.js';
 import { createComputation, stepSemiImplicit, syncDynamicUniforms } from './simulation/gpuComputation.js';
 import { createParticles, getCameraConstant } from './simulation/particles.js';
+import { StarFormationSystem } from './simulation/starFormation.js';
 import { createGUI } from './ui/gui.js';
 
 /**
@@ -67,6 +69,7 @@ class GalaxyApp {
     init() {
         const controller = this.effectController;
         applyPhysicsDefaults(controller);
+        applyStarFormationDefaults(controller);
         const type = Number(controller.typeOfSimulation);
 
         this.container = document.createElement('div');
@@ -107,6 +110,8 @@ class GalaxyApp {
         if (type === SIMULATION_TYPE.UNIVERSE) this.controls.autoRotateSpeed = -1.0;
 
         this.computation = createComputation(this.renderer, controller, this.quality);
+        this.starFormation = new StarFormationSystem();
+        this.starFormation.bindComputation(this.computation);
         // Fresh computation, fresh servo: skip the compile/seed stutter and
         // forget the previous simulation's frame-time history
         this.servoWarmup = 0;
@@ -160,6 +165,7 @@ class GalaxyApp {
      * Dispose everything init() created, so init() can run again.
      */
     teardown() {
+        this.starFormation?.dispose();
         this.gasFluid.dispose();
         this.environment.dispose();
         this.scene.remove(this.particles);
@@ -379,6 +385,7 @@ class GalaxyApp {
                         ? universeTimeStepToMyrPerSec(controller.timeStep)
                         : timeStepToMyrPerSec(controller.timeStep);
                     this.simulatedMyr += myrPerSec * (PHYSICS_INTERVAL_MS / 1000);
+                    this.starFormation.update(this.renderer, this.computation, controller, this.simulatedMyr);
                 }
             }
             this.particleUniforms['uMaxAccelerationColor'].value = controller.maxAccelerationColor;

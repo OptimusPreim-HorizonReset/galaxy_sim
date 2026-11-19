@@ -2,7 +2,13 @@ import * as THREE from 'three';
 import { GPUComputationRenderer } from 'three/examples/jsm/misc/GPUComputationRenderer';
 import computeShaderPosition from '../shaders/computeShaderPosition.glsl?raw';
 import computeShaderVelocity from '../shaders/computeShaderVelocity.glsl?raw';
-import { CHUNK_PAIR_BUDGET_MAX, HALO_RMAX_FACTOR, SIMULATION_TYPE } from '../config/constants.js';
+import {
+    CHUNK_PAIR_BUDGET_MAX,
+    HALO_RMAX_FACTOR,
+    PHYSICS_INTERVAL_MS,
+    SIMULATION_TYPE
+} from '../config/constants.js';
+import { timeStepToMyrPerSec, universeTimeStepToMyrPerSec } from '../config/units.js';
 import { buildHaloTexture } from '../physics/halo.js';
 import { seedGalaxy, seedGalaxyCollision, seedUniverse } from '../physics/seed.js';
 
@@ -55,6 +61,9 @@ export function createComputation(renderer, controller, quality) {
     velocityUniforms['uStickiness'] = { value: 0.0 };
     velocityUniforms['uStickyRadius'] = { value: 0.0 };
     velocityUniforms['uGasPressure'] = { value: 0.0 };
+    velocityUniforms['uFusionPressure'] = { value: 0.0 };
+    velocityUniforms['uFusionSourceIds'] = { value: null };
+    velocityUniforms['uFusionSourceCount'] = { value: 0.0 };
     velocityUniforms['uHaloGM'] = { value: 0.0 };
     velocityUniforms['uHaloCount'] = { value: 0.0 };
     // Set to 1.0 by the app when the two collision black holes get close
@@ -69,6 +78,10 @@ export function createComputation(renderer, controller, quality) {
     // close pair is a merger): the flat force out to ~sqrt(gravity) units is
     // what drives the clustering into groups and filaments. 0 disables it.
     velocityUniforms['uPairForceCap'] = { value: type === SIMULATION_TYPE.UNIVERSE ? 1.0 : 0.0 };
+
+    const positionUniforms = positionVariable.material.uniforms;
+    positionUniforms['uFusionAgeStep'] = { value: 0.0 };
+    positionUniforms['uFusionDurationMyr'] = { value: controller.fusionFeedbackDurationMyr ?? 30 };
 
     const error = gpuCompute.init();
     if (error !== null) {
@@ -108,11 +121,18 @@ export function syncDynamicUniforms(computation, controller) {
     uniforms['uStickiness'].value = controller.stickiness;
     uniforms['uStickyRadius'].value = controller.stickyRadius;
     uniforms['uGasPressure'].value = controller.gasPressure;
+    uniforms['uFusionPressure'].value = controller.fusionPressure ?? 0;
     // One halo per galaxy: single galaxy mode has one at the origin, collision
     // mode one per moving black hole. Halo mass is a multiple of its own
     // galaxy's luminous (particle) mass, so each collision galaxy gets the
     // same halo/stars ratio as the single-galaxy scenario.
     const type = Number(controller.typeOfSimulation);
+    const simulatedMyrPerSec = type === SIMULATION_TYPE.UNIVERSE
+        ? universeTimeStepToMyrPerSec(controller.timeStep)
+        : timeStepToMyrPerSec(controller.timeStep);
+    const positionUniforms = computation.positionVariable.material.uniforms;
+    positionUniforms['uFusionAgeStep'].value = simulatedMyrPerSec * (PHYSICS_INTERVAL_MS / 1000);
+    positionUniforms['uFusionDurationMyr'].value = controller.fusionFeedbackDurationMyr ?? 30;
     const haloCount = type === SIMULATION_TYPE.GALAXY ? 1
         : type === SIMULATION_TYPE.GALAXY_COLLISION ? 2 : 0;
     uniforms['uHaloCount'].value = haloCount;

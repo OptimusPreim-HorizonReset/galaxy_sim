@@ -51,9 +51,8 @@ export function createParticles(controller, camera) {
         'uLuminosity': { value: controller.luminosity },
         'uHideDarkMatter': { value: controller.hideDarkMatter },
         'uGasMode': { value: 1.0 },
-        // Universe mode sizes the star splats by acceleration instead of the
-        // neighbor count: at the universe's low interaction rate the sampled
-        // neighbor counts are too sparse to drive the dilation
+        // Universe mode uses galaxy-specific culling and full sub-pixel
+        // emission; fluid particle size still comes from controller.particleSize.
         'uAccSplat': { value: controller.typeOfSimulation === SIMULATION_TYPE.UNIVERSE ? 1.0 : 0.0 },
         'uParticleSize': { value: controller.particleSize },
         'uGasBrightness': { value: controller.gasBrightness },
