@@ -16,35 +16,44 @@ export function getCameraConstant(camera) {
     return window.innerHeight / (Math.tan(THREE.MathUtils.DEG2RAD * 0.5 * camera.fov) / camera.zoom);
 }
 
+export function resizeParticleGeometry(geometry, particleCount, textureSize) {
+    if (!Number.isInteger(particleCount) || particleCount < 1
+        || !Number.isInteger(textureSize) || textureSize < 1
+        || particleCount > textureSize * textureSize) {
+        throw new RangeError('Particle geometry count exceeds its square texture capacity.');
+    }
+    const positions = new Float32Array(particleCount * 3);
+    const uvs = new Float32Array(particleCount * 2);
+    for (let particle = 0; particle < particleCount; particle++) {
+        const column = particle % textureSize;
+        const row = Math.floor(particle / textureSize);
+        uvs[particle * 2] = (column + 0.5) / textureSize;
+        uvs[particle * 2 + 1] = (row + 0.5) / textureSize;
+    }
+    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+    geometry.setDrawRange(0, particleCount);
+}
+
 /**
  * Create the particle geometry, shader material and render uniforms.
  *
  * @returns {{particles, geometry, material, uniforms}}
  */
-export function createParticles(controller, camera) {
-    const particleCount = controller.numberOfStars;
+export function createParticles(controller, camera, computation = null) {
+    const particleCount = computation?.particleCount ?? controller.numberOfStars;
+    const textureSize = computation?.textureSize ?? Math.round(Math.sqrt(particleCount));
     const geometry = new THREE.BufferGeometry();
-
-    // Placeholder positions (the real positions come from the GPGPU texture)
-    const positions = new Float32Array(particleCount * 3);
-
-    // UV coordinates identifying each particle in the GPGPU textures
-    const uvs = new Float32Array(particleCount * 2);
-    const matrixSize = Math.sqrt(particleCount);
-    let p = 0;
-    for (let j = 0; j < matrixSize; j++) {
-        for (let i = 0; i < matrixSize; i++) {
-            uvs[p++] = i / (matrixSize - 1);
-            uvs[p++] = j / (matrixSize - 1);
-        }
-    }
-
-    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-    geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+    resizeParticleGeometry(geometry, particleCount, textureSize);
 
     const uniforms = {
         'texturePosition': { value: null },
         'textureVelocity': { value: null },
+        'uParticleMetadata': { value: null },
+        'uCausalGasDensity': { value: null },
+        'uCausalGas': { value: 0.0 },
+        'uCausalGasSmoothingLength': { value: 1.0 },
+        'uElementParticles': { value: 0.0 },
         'cameraConstant': { value: getCameraConstant(camera) },
         'particlesCount': { value: particleCount },
         'uMaxAccelerationColor': { value: controller.maxAccelerationColor },

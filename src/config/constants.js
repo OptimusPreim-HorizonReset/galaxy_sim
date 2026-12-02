@@ -27,6 +27,11 @@ export const EINASTO_ALPHA = 0.17;
 export const HALO_RS_FACTOR = 0.2;   // Einasto scale radius, as a fraction of the galaxy radius
 export const HALO_RMAX_FACTOR = 6.0; // radius covered by the enclosed-mass lookup table
 export const HALO_TABLE_SIZE = 256;
+export const HALO_PARTICLE_FRACTION = 0.25;
+export const CAUSAL_GAS_ADIABATIC_INDEX = 5 / 3;
+export const CAUSAL_GAS_DEFAULT_FRACTION = 0.25;
+export const CAUSAL_GAS_INITIAL_SOUND_SPEED_FRACTION = 0.05;
+export const CAUSAL_GAS_SMOOTHING_LENGTH_FACTOR = 0.2;
 // Collision mode: once the two black holes come closer than this fraction of
 // the galaxy radius, their halos coalesce into a single one (see app.js)
 export const HALO_MERGE_RADIUS_FACTOR = 0.15;

@@ -1,5 +1,6 @@
-import { SIMULATION_TYPE } from '../config/constants.js';
+import { CAUSAL_GAS_DEFAULT_FRACTION, SIMULATION_TYPE } from '../config/constants.js';
 import { DEFAULT_UNIVERSE_GAS_FRACTION } from '../config/starFormation.js';
+import { MAX_CAUSAL_PARTICLES } from '../simulation/causalGravity.js';
 import {
     BH_MSUN6_PER_FORCE,
     KLY_PER_UNIT,
@@ -252,6 +253,7 @@ export function createGUI(app) {
     const controller = app.effectController;
     const type = Number(controller.typeOfSimulation);
     const isGalaxyMode = type === SIMULATION_TYPE.GALAXY || type === SIMULATION_TYPE.GALAXY_COLLISION;
+    const isCausalMode = controller.gravityModel === 'causal';
     const sync = () => app.syncUniforms();
 
     const root = el('div', 'sp-root', document.body);
@@ -406,6 +408,66 @@ export function createGUI(app) {
             app.stats.dom.style.display = v ? '' : 'none';
         }
     });
+    addToggle(settingsAdvanced, {
+        label: 'Performance diagnostics',
+        value: app.showPerformanceMetrics,
+        title: 'Collect rolling CPU frame/physics/readback timings and asynchronous GPU stage timings.',
+        onChange: (enabled) => {
+            app.showPerformanceMetrics = enabled;
+            app.performanceMetrics.clear();
+            app.performanceMetrics.enabled = enabled;
+            app.performanceDisplay.hidden = !enabled;
+        }
+    });
+    if (isGalaxyMode) {
+        addToggle(settingsAdvanced, {
+            label: 'Causal weak-field GR reference',
+            value: isCausalMode,
+            title: `Experimental GPU reference. Uses at most ${MAX_CAUSAL_PARTICLES} particles and a CFL-limited time step; optional gas uses conservative SPH.`,
+            onChange: (enabled) => {
+                if (enabled) {
+                    controller.gravityModel = 'causal';
+                    controller.numberOfStars = Math.min(
+                        MAX_CAUSAL_PARTICLES,
+                        Math.max(4, Math.floor(Math.sqrt(controller.numberOfStars)) ** 2)
+                    );
+                    controller.timeStep = myrPerSecToTimeStep(
+                        type === SIMULATION_TYPE.GALAXY_COLLISION ? 0.3 : 0.15
+                    );
+                    if (!(controller.haloMassFactor > 0)) controller.haloMassFactor = 2;
+                    controller.gasFraction = controller.causalGasEnabled
+                        ? (controller.gasFraction > 0
+                            ? controller.gasFraction
+                            : CAUSAL_GAS_DEFAULT_FRACTION)
+                        : 0;
+                    controller.blackHoleForce = 1;
+                    controller.softening = Math.max(controller.softening, 1 / LY_PER_UNIT);
+                } else {
+                    controller.gravityModel = 'newtonian';
+                }
+                app.restartSimulation();
+            }
+        });
+        if (isCausalMode) {
+            addToggle(settingsAdvanced, {
+                label: 'Conservative ideal-gas SPH',
+                value: Boolean(controller.causalGasEnabled),
+                title: 'Experimental adiabatic SPH with symmetric pressure forces and viscous heating; restart required.',
+                onChange: (enabled) => {
+                    controller.causalGasEnabled = enabled;
+                    controller.gasFraction = enabled ? CAUSAL_GAS_DEFAULT_FRACTION : 0;
+                    app.restartSimulation();
+                }
+            });
+            const causalScope = type === SIMULATION_TYPE.GALAXY_COLLISION
+                ? 'Two collisionless galaxies'
+                : 'One collisionless galaxy';
+            const gasScope = controller.causalGasEnabled
+                ? 'Nonrelativistic adiabatic γ=5/3 SPH gas is enabled (25% initial fraction, fixed 0.2R smoothing length).'
+                : 'Gas physics is disabled until the SPH toggle is enabled (default 25% fraction, γ=5/3).';
+            addNote(settingsAdvanced, `${causalScope} with a smoothly truncated Einasto particle halo; outer mass is omitted. Velocities are sampled from an isotropic Eddington distribution in a sphericalized disk potential; low particle count and sphericalization remain approximations. ${gasScope} Elemental star formation is available when gas is enabled; the Newtonian same-element force boost is not used.`);
+        }
+    }
 
     /* ================== Simulation tab ================== */
     // Sliders show real astronomical values (see config/units.js for the
@@ -419,7 +481,7 @@ export function createGUI(app) {
         title: 'Strength of gravity as a multiple of Newton\'s constant (1 = real gravity)',
         onChange: (v) => { controller.gravity = v * gRef; sync(); }
     });
-    if (isGalaxyMode) {
+    if (isGalaxyMode && !isCausalMode) {
         addSlider(simulation, {
             label: 'Black hole mass (10⁶ M☉)', min: 0, max: 5000, step: 1,
             value: controller.blackHoleForce * BH_MSUN6_PER_FORCE,
@@ -431,6 +493,10 @@ export function createGUI(app) {
             title: 'Each particle stands for a cluster of ~500,000 solar masses of stars',
             onChange: (v) => { controller.numberOfStars = v; }
         });
+    } else if (isCausalMode) {
+        addNote(simulation, type === SIMULATION_TYPE.GALAXY_COLLISION
+            ? `Collision reference evolves two low-mass central particles. Total particle count is capped at ${MAX_CAUSAL_PARTICLES}.`
+            : `Causal reference uses one low-mass central particle. Particle count is capped at ${MAX_CAUSAL_PARTICLES}.`);
     } else {
         addSlider(simulation, {
             label: 'Galaxies', min: 2, max: 10000000, step: 1, value: controller.numberOfStars, restart: true,
@@ -439,47 +505,58 @@ export function createGUI(app) {
     }
 
     const simulationAdvanced = addAdvanced(simulation, 'simulation');
-    addSlider(simulationAdvanced, {
-        label: 'Interaction rate (%)', min: 0, max: 100, step: 0.1,
-        value: controller.interactionRate * 100,
-        title: 'Fraction of the other particles each particle actually attracts (accuracy vs speed)',
-        onChange: (v) => { controller.interactionRate = v / 100; sync(); }
-    });
+    if (!isCausalMode) {
+        addSlider(simulationAdvanced, {
+            label: 'Interaction rate (%)', min: 0, max: 100, step: 0.1,
+            value: controller.interactionRate * 100,
+            title: 'Fraction of the other particles each particle actually attracts (accuracy vs speed)',
+            onChange: (v) => { controller.interactionRate = v / 100; sync(); }
+        });
+    }
     if (isGalaxyMode) {
         addSlider(simulationAdvanced, {
-            label: 'Simulation speed (Myr/s)', min: 0, max: 190, step: 0.5,
+            label: 'Simulation speed (Myr/s)',
+            min: isCausalMode
+                ? (type === SIMULATION_TYPE.GALAXY_COLLISION ? 0.3 : 0.15)
+                : 0,
+            max: isCausalMode ? 0.3 : 190,
+            step: isCausalMode ? 0.01 : 0.5,
             value: timeStepToMyrPerSec(controller.timeStep),
-            title: 'Simulated megayears per real-time second. The Sun orbits the galaxy in ~220 Myr',
+            title: isCausalMode
+                ? 'CFL-limited simulated megayears per real-time second'
+                : 'Simulated megayears per real-time second. The Sun orbits the galaxy in ~220 Myr',
             onChange: (v) => { controller.timeStep = myrPerSecToTimeStep(v); sync(); }
         });
         addSlider(simulationAdvanced, {
-            label: 'Gravity softening (ly)', min: 0, max: 9800, step: 10,
+            label: 'Gravity softening (ly)', min: isCausalMode ? 1 : 0, max: 9800, step: 10,
             value: controller.softening * LY_PER_UNIT,
             title: 'Physical size given to each particle so close encounters stay finite',
             onChange: (v) => { controller.softening = v / LY_PER_UNIT; sync(); }
         });
-        addSlider(simulationAdvanced, {
-            label: 'Gas stickiness (%)', min: 0, max: 100, step: 1,
-            value: controller.stickiness * 100,
-            title: 'Share of the approach velocity lost when two gas clouds collide',
-            onChange: (v) => { controller.stickiness = v / 100; sync(); }
-        });
-        addSlider(simulationAdvanced, {
-            label: 'Gas collision radius (ly)', min: 0, max: 9800, step: 10,
-            value: controller.stickyRadius * LY_PER_UNIT,
-            title: 'Distance below which two gas clouds collide',
-            onChange: (v) => { controller.stickyRadius = v / LY_PER_UNIT; sync(); }
-        });
-        addSlider(simulationAdvanced, {
-            label: 'Gas pressure', min: 0, max: 30, step: 0.1, value: controller.gasPressure,
-            title: 'Short-range repulsion capping the gas density (interstellar pressure floor)',
-            onChange: (v) => { controller.gasPressure = v; sync(); }
-        });
-        addSlider(simulationAdvanced, {
-            label: 'Halo mass (× stellar mass)', min: 0, max: 10, step: 0.1, value: controller.haloMassFactor,
-            title: 'Dark matter halo mass per galaxy, as a multiple of its stars (~5 for the Milky Way)',
-            onChange: (v) => { controller.haloMassFactor = v; sync(); }
-        });
+        if (!isCausalMode) {
+            addSlider(simulationAdvanced, {
+                label: 'Gas stickiness (%)', min: 0, max: 100, step: 1,
+                value: controller.stickiness * 100,
+                title: 'Share of the approach velocity lost when two gas clouds collide',
+                onChange: (v) => { controller.stickiness = v / 100; sync(); }
+            });
+            addSlider(simulationAdvanced, {
+                label: 'Gas collision radius (ly)', min: 0, max: 9800, step: 10,
+                value: controller.stickyRadius * LY_PER_UNIT,
+                title: 'Distance below which two gas clouds collide',
+                onChange: (v) => { controller.stickyRadius = v / LY_PER_UNIT; sync(); }
+            });
+            addSlider(simulationAdvanced, {
+                label: 'Gas pressure', min: 0, max: 30, step: 0.1, value: controller.gasPressure,
+                title: 'Short-range repulsion capping the gas density (interstellar pressure floor)',
+                onChange: (v) => { controller.gasPressure = v; sync(); }
+            });
+            addSlider(simulationAdvanced, {
+                label: 'Halo mass (× stellar mass)', min: 0, max: 10, step: 0.1, value: controller.haloMassFactor,
+                title: 'Dark matter halo mass per galaxy, as a multiple of its stars (~5 for the Milky Way)',
+                onChange: (v) => { controller.haloMassFactor = v; sync(); }
+            });
+        }
         addSlider(simulationAdvanced, {
             label: 'Galaxy diameter (kly)', min: 1, max: 980, step: 1,
             value: controller.radius * 2 * KLY_PER_UNIT, restart: true,
@@ -497,12 +574,14 @@ export function createGUI(app) {
             title: 'How strongly the stars pile up toward the center (disk scale length)',
             onChange: (v) => { controller.middleVelocity = v; }
         });
-        addSlider(simulationAdvanced, {
-            label: 'Gas fraction (%)', min: 0, max: 100, step: 1,
-            value: controller.gasFraction * 100, restart: true,
-            title: 'Share of the particles that are gas clouds instead of stars (~15% in the Milky Way)',
-            onChange: (v) => { controller.gasFraction = v / 100; }
-        });
+        if (!isCausalMode) {
+            addSlider(simulationAdvanced, {
+                label: 'Gas fraction (%)', min: 0, max: 100, step: 1,
+                value: controller.gasFraction * 100, restart: true,
+                title: 'Share of the particles that are gas clouds instead of stars (~15% in the Milky Way)',
+                onChange: (v) => { controller.gasFraction = v / 100; }
+            });
+        }
         addSlider(simulationAdvanced, {
             label: 'Velocity dispersion (%)', min: 0, max: 50, step: 0.5,
             value: controller.velocityDispersion * 100, restart: true,
@@ -553,48 +632,95 @@ export function createGUI(app) {
             onChange: (v) => { controller.gasFraction = v / 100; }
         });
     }
-    el('div', 'sp-group-title', simulationAdvanced).textContent = 'Star formation';
-    addToggle(simulationAdvanced, {
-        label: 'Enable gas-to-star formation',
-        value: controller.starFormationEnabled,
-        onChange: (v) => {
-            controller.starFormationEnabled = v;
-            if (v && type === SIMULATION_TYPE.UNIVERSE && controller.gasFraction <= 0) {
-                controller.gasFraction = DEFAULT_UNIVERSE_GAS_FRACTION;
-                app.restartSimulation();
-            }
+    if (!isCausalMode || controller.causalGasEnabled) {
+        el('div', 'sp-group-title', simulationAdvanced).textContent = 'Star formation';
+        addToggle(simulationAdvanced, {
+            label: 'Periodic-table element clusters',
+            value: controller.elementalStarSpawningEnabled,
+            title: 'Gas events prefer persistent clouds in the gas-color transition band set by Gas glow threshold, favoring outer condensations when color scores are comparable.',
+            onChange: (enabled) => { controller.elementalStarSpawningEnabled = enabled; }
+        });
+        addToggle(simulationAdvanced, {
+            label: 'Rare heavy-element fusion',
+            value: controller.elementalFusionEnabled,
+            title: 'Elements above iron form sporadically from close, gravitationally bound element-particle pairs.',
+            onChange: (enabled) => { controller.elementalFusionEnabled = enabled; }
+        });
+        if (!isCausalMode) {
+            addToggle(simulationAdvanced, {
+                label: 'Same-element attraction boost',
+                value: controller.elementalPairForceEnabled,
+                title: 'Particles with the same element attract 1.5× more strongly in the Newtonian model.',
+                onChange: (enabled) => {
+                    controller.elementalPairForceEnabled = enabled;
+                    sync();
+                }
+            });
         }
-    });
-    addSlider(simulationAdvanced, {
-        label: 'Formation density threshold', min: 1, max: 100, step: 1,
-        value: controller.starFormationDensityThreshold,
-        title: 'Sampled gas-neighbor count required for a persistent compressed cloud',
-        onChange: (v) => { controller.starFormationDensityThreshold = v; }
-    });
-    addSlider(simulationAdvanced, {
-        label: 'Cloud persistence (Myr)', min: 0, max: 1000, step: 5,
-        value: controller.starFormationHoldMyr,
-        title: 'How long a gas group must remain dense before forming stars',
-        onChange: (v) => { controller.starFormationHoldMyr = v; }
-    });
-    addSlider(simulationAdvanced, {
-        label: 'Star mass efficiency (%)', min: 20, max: 80, step: 1,
-        value: controller.starFormationEfficiency * 100,
-        title: 'Share of the compressed particle group converted to star particles',
-        onChange: (v) => { controller.starFormationEfficiency = v / 100; }
-    });
-    addSlider(simulationAdvanced, {
-        label: 'Fusion pressure', min: 0, max: 10, step: 0.05,
-        value: controller.fusionPressure,
-        title: 'Moderate, short-lived radial feedback summed per young-star mass unit onto nearby gas',
-        onChange: (v) => { controller.fusionPressure = v; sync(); }
-    });
-    addSlider(simulationAdvanced, {
-        label: 'Fusion feedback duration (Myr)', min: 0, max: 1000, step: 5,
-        value: controller.fusionFeedbackDurationMyr,
-        title: 'How long a new star keeps pushing nearby gas away',
-        onChange: (v) => { controller.fusionFeedbackDurationMyr = v; sync(); }
-    });
+        addToggle(simulationAdvanced, {
+            label: 'Enable gas-to-star formation',
+            value: controller.starFormationEnabled,
+            onChange: (v) => {
+                controller.starFormationEnabled = v;
+                if (v && type === SIMULATION_TYPE.UNIVERSE && controller.gasFraction <= 0) {
+                    controller.gasFraction = DEFAULT_UNIVERSE_GAS_FRACTION;
+                    app.restartSimulation();
+                }
+            }
+        });
+        addToggle(simulationAdvanced, {
+            label: 'Bound gas mergers and SMBH growth',
+            value: controller.gasMergersEnabled,
+            title: 'Merge persistent SPH-overlapping, subsonic bound gas; dense remnants can become variable-mass black holes. Pair scans run off the render thread and adapt to particle count.',
+            onChange: (enabled) => { controller.gasMergersEnabled = enabled; }
+        });
+        addNote(
+            simulationAdvanced,
+            'Diffuse-gas merging requires SPH volume IoU ≥ 0.5 for 250 Myr, with 20% overlap hysteresis. A worker performs the pair search every 2–4 particle-state scans depending on count; dense bound remnants can form variable-mass SMBHs.'
+        );
+        addNote(
+            simulationAdvanced,
+            'Gas events directly spawn He–Fe. Heavier products form only through rare bound fusion; daughters inherit parent velocity, split the parent mass, and remain below 80% of the local escape speed relative to the parent flow.'
+        );
+        addSlider(simulationAdvanced, {
+            label: 'Heavy-element fusion rate (per Gyr)', min: 0, max: 1, step: 0.01,
+            value: controller.elementFusionRatePerMyr * 1000,
+            title: 'Poisson event rate for each eligible close, bound element-particle pair',
+            onChange: (v) => { controller.elementFusionRatePerMyr = v / 1000; }
+        });
+        addSlider(simulationAdvanced, {
+            label: 'Formation density threshold', min: 1, max: 100, step: 1,
+            value: controller.starFormationDensityThreshold,
+            title: 'Sampled gas-neighbor count required for a persistent compressed cloud',
+            onChange: (v) => { controller.starFormationDensityThreshold = v; }
+        });
+        addSlider(simulationAdvanced, {
+            label: 'Cloud persistence (Myr)', min: 0, max: 1000, step: 5,
+            value: controller.starFormationHoldMyr,
+            title: 'How long a gas group must remain dense before forming stars',
+            onChange: (v) => { controller.starFormationHoldMyr = v; }
+        });
+        addSlider(simulationAdvanced, {
+            label: 'Star mass efficiency (%)', min: 20, max: 80, step: 1,
+            value: controller.starFormationEfficiency * 100,
+            title: 'Share of the compressed particle group converted to star particles',
+            onChange: (v) => { controller.starFormationEfficiency = v / 100; }
+        });
+        if (!isCausalMode) {
+            addSlider(simulationAdvanced, {
+                label: 'Fusion pressure', min: 0, max: 10, step: 0.05,
+                value: controller.fusionPressure,
+                title: 'Moderate, short-lived radial feedback summed per young-star mass unit onto nearby gas',
+                onChange: (v) => { controller.fusionPressure = v; sync(); }
+            });
+            addSlider(simulationAdvanced, {
+                label: 'Fusion feedback duration (Myr)', min: 0, max: 1000, step: 5,
+                value: controller.fusionFeedbackDurationMyr,
+                title: 'How long a new star keeps pushing nearby gas away',
+                onChange: (v) => { controller.fusionFeedbackDurationMyr = v; sync(); }
+            });
+        }
+    }
     if (type === SIMULATION_TYPE.UNIVERSE) {
         addNote(simulationAdvanced, 'Universe events represent proto-galaxies at this simulation scale.');
     }
@@ -713,6 +839,7 @@ export function createGUI(app) {
     });
     addSlider(graphicsAdvanced, {
         label: 'Gas glow threshold', min: 1, max: 100, step: 0.5, value: controller.gasDensityScale,
+        title: 'Sets the blue-to-dense gas color transition and moves the preferred density band for elemental formation.',
         onChange: (v) => { controller.gasDensityScale = v; }
     });
     if (isGalaxyMode) {

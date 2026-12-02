@@ -19,6 +19,7 @@ uniform float uHaloRMax;
 // pinned black hole), 2 in collision mode (each anchored to its galaxy's
 // moving black hole, stored at particle indices 0 and 1)
 uniform float uHaloCount;
+uniform float uHaloMergeRadius;
 // 1.0 once the two collision black holes have come close enough that their
 // halos coalesce into a single halo of the combined mass (set from the CPU,
 // which watches the black hole separation; sticky until the next restart)
@@ -29,6 +30,11 @@ uniform float uGasMode;
 // encounter; the capped (flat) short-range force drives the clustering.
 uniform float uPairForceCap;
 uniform sampler2D uHaloProfile;
+uniform sampler2D uParticleMetadata;
+uniform sampler2D uParticleState;
+uniform float uElementPairForce;
+uniform float uParticleCount;
+uniform float uActiveTextureSize;
 
 
 const float width = resolution.x;
@@ -52,17 +58,21 @@ void main()	{
 
     // Calculate the ID and UV coordinate of the current pixel
     vec2 uv = gl_FragCoord.xy / resolution.xy;
-    float idParticle = uv.y * resolution.x + uv.x;
+    float targetParticleIndex = floor(gl_FragCoord.y) * resolution.x + floor(gl_FragCoord.x);
 
     // Sample the position and velocity of the current particle from the input textures
     vec4 tmpPos = texture2D( texturePosition, uv );
     vec3 pos = tmpPos.xyz;
+    vec4 particleMetadata = texture2D( uParticleMetadata, uv );
 
     vec4 tmpVel = texture2D( textureVelocity, uv );
     vec3 vel = tmpVel.xyz;
 
     float accColor = tmpVel.w;
-
+    if (targetParticleIndex >= uParticleCount || particleMetadata.a < 0.5) {
+        gl_FragColor = vec4(vel, 0.0);
+        return;
+    }
     // Position w flags gas (1.0), black holes (2.0), and young stars (0.1-0.5).
     // Young stars remain ordinary-mass, non-gas particles.
     bool isGas = uGasMode > 0.5 && tmpPos.w > 0.5 && tmpPos.w < 1.5;
@@ -78,6 +88,16 @@ void main()	{
     // The single-galaxy anchor is pinned at the origin, so it is skipped.
     float pIndex = floor( gl_FragCoord.y ) * width + floor( gl_FragCoord.x );
     bool isHaloAnchor = uHaloGM > 0.0 && uHaloCount > 1.5 && tmpPos.w > 1.5 && pIndex < uHaloCount;
+    bool halosMerged = uHalosMerged > 0.5;
+    if ( !halosMerged && uHaloGM > 0.0 && uHaloCount > 1.5 ) {
+        vec3 centerA = texture2D(
+            texturePosition, vec2( 0.5 / resolution.x, 0.5 / resolution.y )
+        ).xyz;
+        vec3 centerB = texture2D(
+            texturePosition, vec2( 1.5 / resolution.x, 0.5 / resolution.y )
+        ).xyz;
+        halosMerged = distance( centerA, centerB ) < uHaloMergeRadius;
+    }
     vec3 haloReaction = vec3( 0.0 );
 
     // Sticky particle accumulators: summed inelastic collision impulses
@@ -93,8 +113,8 @@ void main()	{
     float coreRadius = uStickyRadius * 0.5;
 
     // Calculate the acceleration due to gravity from all other particles
-    for ( float y = 0.0; y < height * interactionRate; y++ ) {
-        for ( float x = 0.0; x < width * interactionRate; x++ ) {
+    for ( float y = 0.0; y < uActiveTextureSize * interactionRate; y++ ) {
+        for ( float x = 0.0; x < uActiveTextureSize * interactionRate; x++ ) {
             // Calculate the UV coordinate of the other particle
             vec2 secondParticleCoords = vec2( x + 0.5, y  + 0.5) / resolution.xy;
             // Sample the position of the other particle
@@ -102,10 +122,12 @@ void main()	{
             vec3 pos2 = tmpPos2.xyz;
 
             // Calculate the ID of the other particle
-            float idParticle2 = secondParticleCoords.y * resolution.x + secondParticleCoords.x;
+            float sourceParticleIndex = y * resolution.x + x;
+            vec4 sourceMetadata = texture2D( uParticleMetadata, secondParticleCoords );
+            if ( sourceParticleIndex >= uParticleCount || sourceMetadata.a < 0.5 ) continue;
 
             // Skip the current particle
-            if ( idParticle == idParticle2 ) {
+            if ( targetParticleIndex == sourceParticleIndex ) {
                 continue;
             }
 
@@ -119,13 +141,20 @@ void main()	{
             float softenedSq = distanceSq + softeningSq + 0.0001;
             float invDist = inversesqrt( softenedSq );
 
-            float massG = gravity;
-            // Black holes (position w = 2.0) are blackHoleForce times heavier
-            // than a regular particle; they move freely, so each galaxy of a
-            // collision carries its own
+            float sourceMass = sourceMetadata.g;
+            // Preserve the live black-hole mass slider while ordinary and
+            // elemental particles use their per-particle synthetic masses.
             if ( tmpPos2.w > 1.5 ) {
-                massG = gravity * blackHoleForce;
+                if ( texture2D( uParticleState, secondParticleCoords ).r < 0.5 ) {
+                    sourceMass = blackHoleForce;
+                }
             }
+            float sameElementBoost = uElementPairForce > 0.5
+                && particleMetadata.r > 0.5
+                && abs(particleMetadata.r - sourceMetadata.r) < 0.25
+                ? 1.5
+                : 1.0;
+            float massG = gravity * sourceMass * sameElementBoost;
 
             // Add the acceleration to the total acceleration (dPos / d^3, softened)
             vec3 pairAcc = massG * invDist * invDist * invDist * dPos;
@@ -173,9 +202,8 @@ void main()	{
     }
 
     // Young-star feedback is evaluated against a compact list rather than the
-    // interaction-rate sample above, so it remains active at every mode's
-    // coarse gravitational sampling rate. Ordinary particles have equal mass:
-    // each source entry contributes one stellar mass unit to nearby gas.
+    // interaction-rate sample above. Elemental stars scale the impulse by
+    // their per-particle mass metadata.
     if ( isGas && uFusionSourceCount > 0.5 ) {
         float fusionRadius = max( 2.0 * uStickyRadius, 1e-4 );
         for ( int s = 0; s < 64; s++ ) {
@@ -186,7 +214,8 @@ void main()	{
             );
             float sourceIndex = sourceInfo.r;
             vec2 sourcePixel = vec2( mod( sourceIndex, width ), floor( sourceIndex / width ) );
-            vec4 sourcePosition = texture2D( texturePosition, ( sourcePixel + 0.5 ) / resolution.xy );
+            vec2 sourceUv = ( sourcePixel + 0.5 ) / resolution.xy;
+            vec4 sourcePosition = texture2D( texturePosition, sourceUv );
             if ( sourcePosition.w <= 0.1 || sourcePosition.w >= 0.5 ) continue;
 
             vec3 dStar = sourcePosition.xyz - pos;
@@ -195,9 +224,10 @@ void main()	{
                 float dist = sqrt( distanceSq );
                 float strength = clamp( ( sourcePosition.w - 0.1 ) / 0.39, 0.0, 1.0 );
                 float falloff = 1.0 - dist / fusionRadius;
-                float gasMassUnits = 1.0;
+                float sourceMassUnits = texture2D( uParticleMetadata, sourceUv ).g;
+                float gasMassUnits = max(particleMetadata.g, 1e-6);
                 acceleration -= uFusionPressure * sourceInfo.g / gasMassUnits
-                    * strength * falloff * falloff * ( dStar / dist );
+                    * sourceMassUnits * strength * falloff * falloff * ( dStar / dist );
             }
         }
     }
@@ -207,7 +237,7 @@ void main()	{
     // its galaxy's black hole, whose current position is read back from the
     // position texture, so the halos move with their galaxies in collisions.
     if ( uHaloGM > 0.0 ) {
-        if ( uHalosMerged > 0.5 ) {
+        if ( halosMerged ) {
             // Merger remnant: a single halo of the combined mass, centered on
             // the black hole pair's barycenter, so the stars relax into one
             // clump instead of being re-captured by two separate wells
@@ -245,7 +275,7 @@ void main()	{
     // anchor's velocity toward the pair average (momentum-conserving) so the
     // binary decays into a single central object instead of orbiting inside
     // the merged remnant forever.
-    if ( isHaloAnchor && uHalosMerged > 0.5 ) {
+    if ( isHaloAnchor && halosMerged ) {
         vec2 otherUv = vec2( ( 1.0 - pIndex ) + 0.5, 0.5 ) / resolution.xy;
         vec3 velOther = texture2D( textureVelocity, otherUv ).xyz;
         vel = mix( vel, 0.5 * ( vel + velOther ), 0.1 );

@@ -1,4 +1,4 @@
-import { QUALITY, SIMULATION_TYPE } from './constants.js';
+import { PHYSICS_INTERVAL_MS, QUALITY, SIMULATION_TYPE } from './constants.js';
 
 /**
  * Physical calibration of the simulation's internal units, used by the GUI to
@@ -93,4 +93,53 @@ export function timeStepToSpeedFactor(timeStep, refTimeStep) {
 /** Speed multiplier -> timeStep (universe mode). */
 export function speedFactorToTimeStep(factor, refTimeStep) {
     return refTimeStep * factor * factor;
+}
+
+/**
+ * Speed of light expressed in the simulation's world units per simulated Myr.
+ */
+export function lightSpeedUnitsPerMyr(type) {
+    if (type === SIMULATION_TYPE.UNIVERSE) return 1 / MLY_PER_UNIT;
+    if (type === SIMULATION_TYPE.GALAXY || type === SIMULATION_TYPE.GALAXY_COLLISION) {
+        return 1_000_000 / LY_PER_UNIT;
+    }
+    throw new RangeError(`Unknown simulation type for light-speed conversion: ${type}`);
+}
+
+/**
+ * Simulated time advanced by one completed physics step.
+ */
+export function simulationMyrPerPhysicsStep(timeStep, type) {
+    let myrPerSec;
+    if (type === SIMULATION_TYPE.UNIVERSE) {
+        myrPerSec = universeTimeStepToMyrPerSec(timeStep);
+    } else if (type === SIMULATION_TYPE.GALAXY || type === SIMULATION_TYPE.GALAXY_COLLISION) {
+        myrPerSec = timeStepToMyrPerSec(timeStep);
+    } else {
+        throw new RangeError(`Unknown simulation type for time-step conversion: ${type}`);
+    }
+    return myrPerSec * (PHYSICS_INTERVAL_MS / 1000);
+}
+
+/**
+ * Light-travel time for a separation measured in world units.
+ */
+export function lightTravelTimeMyr(distanceUnits, type) {
+    if (!Number.isFinite(distanceUnits) || distanceUnits < 0) {
+        throw new RangeError(`Distance must be finite and non-negative: ${distanceUnits}`);
+    }
+    return distanceUnits / lightSpeedUnitsPerMyr(type);
+}
+
+/**
+ * Courant number for a causal field step and spatial cell size.
+ */
+export function lightCourantNumber(deltaMyr, cellSizeUnits, type) {
+    if (!Number.isFinite(deltaMyr) || deltaMyr < 0) {
+        throw new RangeError(`Step duration must be finite and non-negative: ${deltaMyr}`);
+    }
+    if (!Number.isFinite(cellSizeUnits) || cellSizeUnits <= 0) {
+        throw new RangeError(`Cell size must be finite and positive: ${cellSizeUnits}`);
+    }
+    return lightSpeedUnitsPerMyr(type) * deltaMyr / cellSizeUnits;
 }

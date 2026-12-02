@@ -5,12 +5,23 @@ import computeShaderVelocity from '../shaders/computeShaderVelocity.glsl?raw';
 import {
     CHUNK_PAIR_BUDGET_MAX,
     HALO_RMAX_FACTOR,
+    HALO_MERGE_RADIUS_FACTOR,
     PHYSICS_INTERVAL_MS,
     SIMULATION_TYPE
 } from '../config/constants.js';
 import { timeStepToMyrPerSec, universeTimeStepToMyrPerSec } from '../config/units.js';
 import { buildHaloTexture } from '../physics/halo.js';
 import { seedGalaxy, seedGalaxyCollision, seedUniverse } from '../physics/seed.js';
+import {
+    createParticleMetadataData,
+    createParticleMetadataTexture,
+    createParticleStateData,
+    createParticleStateTexture
+} from './particleMetadata.js';
+import { disposeGpuComputation } from './gpuComputationCleanup.js';
+
+const ESTIMATED_GPU_BYTES_PER_PARTICLE = 192;
+const MAX_DYNAMIC_PARTICLE_GPU_BYTES = 256 * 1024 * 1024;
 
 /**
  * GPGPU particle physics. Particle state lives in two WebGL textures of size
@@ -25,15 +36,116 @@ import { seedGalaxy, seedGalaxyCollision, seedUniverse } from '../physics/seed.j
  *
  * @returns {{gpuCompute, positionVariable, velocityVariable, velocityUniforms, particleCount}}
  */
-export function createComputation(renderer, controller, quality) {
-    const textureSize = Math.round(Math.sqrt(controller.numberOfStars));
-    const gpuCompute = new GPUComputationRenderer(textureSize, textureSize, renderer);
-    if (renderer.capabilities.isWebGL2 === false) {
-        gpuCompute.setDataType(THREE.HalfFloatType);
+function createParticleGpuState(
+    renderer,
+    controller,
+    textureSize,
+    positionData,
+    velocityData,
+    metadataData,
+    stateData,
+    particleCount
+) {
+    const capacity = textureSize * textureSize;
+    if (positionData.length !== capacity * 4
+        || velocityData.length !== capacity * 4
+        || metadataData.length !== capacity * 4
+        || stateData.length !== capacity * 4
+        || !Number.isInteger(particleCount)
+        || particleCount < 1
+        || particleCount > capacity) {
+        throw new RangeError('Particle arrays, active count, and square GPU capacity do not match.');
     }
 
-    const dtPosition = gpuCompute.createTexture();
-    const dtVelocity = gpuCompute.createTexture();
+    const gpuCompute = new GPUComputationRenderer(textureSize, textureSize, renderer);
+    if (!renderer.capabilities.isWebGL2) gpuCompute.setDataType(THREE.HalfFloatType);
+    const positionInitial = gpuCompute.createTexture();
+    const velocityInitial = gpuCompute.createTexture();
+    positionInitial.image.data.set(positionData);
+    velocityInitial.image.data.set(velocityData);
+    const particleMetadataTexture = createParticleMetadataTexture(metadataData, textureSize);
+    const particleStateTexture = createParticleStateTexture(stateData, textureSize);
+
+    const velocityVariable = gpuCompute.addVariable(
+        'textureVelocity', computeShaderVelocity, velocityInitial
+    );
+    const positionVariable = gpuCompute.addVariable(
+        'texturePosition', computeShaderPosition, positionInitial
+    );
+    gpuCompute.setVariableDependencies(velocityVariable, [positionVariable, velocityVariable]);
+    gpuCompute.setVariableDependencies(positionVariable, [positionVariable, velocityVariable]);
+
+    const velocityUniforms = velocityVariable.material.uniforms;
+    Object.assign(velocityUniforms, {
+        gravity: { value: 0 },
+        interactionRate: { value: 0 },
+        timeStep: { value: 0 },
+        uMaxAccelerationColor: { value: 0 },
+        blackHoleForce: { value: 0 },
+        luminosity: { value: 0 },
+        uSoftening: { value: 0 },
+        uStickiness: { value: 0 },
+        uStickyRadius: { value: 0 },
+        uGasPressure: { value: 0 },
+        uFusionPressure: { value: 0 },
+        uFusionSourceIds: { value: null },
+        uFusionSourceCount: { value: 0 },
+        uHaloGM: { value: 0 },
+        uHaloCount: { value: 0 },
+        uHalosMerged: { value: 0 },
+        uHaloRMax: { value: controller.radius * HALO_RMAX_FACTOR },
+        uHaloMergeRadius: { value: controller.radius * HALO_MERGE_RADIUS_FACTOR },
+        uHaloProfile: { value: buildHaloTexture(controller.radius) },
+        uParticleMetadata: { value: particleMetadataTexture },
+        uParticleState: { value: particleStateTexture },
+        uElementPairForce: { value: 1 },
+        uParticleCount: { value: particleCount },
+        uActiveTextureSize: { value: Math.ceil(Math.sqrt(particleCount)) },
+        uGasMode: { value: 1 },
+        uPairForceCap: {
+            value: Number(controller.typeOfSimulation) === SIMULATION_TYPE.UNIVERSE ? 1 : 0
+        }
+    });
+    const positionUniforms = positionVariable.material.uniforms;
+    positionUniforms.uFusionAgeStep = { value: 0 };
+    positionUniforms.uFusionDurationMyr = {
+        value: controller.fusionFeedbackDurationMyr ?? 30
+    };
+
+    const error = gpuCompute.init();
+    if (error !== null) {
+        disposeGpuComputation(gpuCompute);
+        particleMetadataTexture.dispose();
+        particleStateTexture.dispose();
+        velocityUniforms.uHaloProfile.value.dispose();
+        throw new Error(`Failed to initialize particle GPU computation: ${error}`);
+    }
+    return {
+        gpuCompute,
+        positionVariable,
+        velocityVariable,
+        velocityUniforms,
+        particleMetadataData: metadataData,
+        particleMetadataTexture,
+        particleStateData: stateData,
+        particleStateTexture,
+        particleCount,
+        capacity,
+        textureSize,
+        dispose() {
+            disposeGpuComputation(gpuCompute);
+            particleMetadataTexture.dispose();
+            particleStateTexture.dispose();
+            velocityUniforms.uHaloProfile.value.dispose();
+        }
+    };
+}
+
+export function createComputation(renderer, controller, quality) {
+    const textureSize = Math.round(Math.sqrt(controller.numberOfStars));
+    const capacity = textureSize * textureSize;
+    const dtPosition = { image: { data: new Float32Array(capacity * 4) } };
+    const dtVelocity = { image: { data: new Float32Array(capacity * 4) } };
 
     const type = Number(controller.typeOfSimulation);
     if (type === SIMULATION_TYPE.GALAXY) {
@@ -43,50 +155,22 @@ export function createComputation(renderer, controller, quality) {
     } else if (type === SIMULATION_TYPE.GALAXY_COLLISION) {
         seedGalaxyCollision(dtPosition, dtVelocity, controller);
     }
-
-    const velocityVariable = gpuCompute.addVariable('textureVelocity', computeShaderVelocity, dtVelocity);
-    const positionVariable = gpuCompute.addVariable('texturePosition', computeShaderPosition, dtPosition);
-
-    gpuCompute.setVariableDependencies(velocityVariable, [positionVariable, velocityVariable]);
-    gpuCompute.setVariableDependencies(positionVariable, [positionVariable, velocityVariable]);
-
-    const velocityUniforms = velocityVariable.material.uniforms;
-    velocityUniforms['gravity'] = { value: 0.0 };
-    velocityUniforms['interactionRate'] = { value: 0.0 };
-    velocityUniforms['timeStep'] = { value: 0.0 };
-    velocityUniforms['uMaxAccelerationColor'] = { value: 0.0 };
-    velocityUniforms['blackHoleForce'] = { value: 0.0 };
-    velocityUniforms['luminosity'] = { value: 0.0 };
-    velocityUniforms['uSoftening'] = { value: 0.0 };
-    velocityUniforms['uStickiness'] = { value: 0.0 };
-    velocityUniforms['uStickyRadius'] = { value: 0.0 };
-    velocityUniforms['uGasPressure'] = { value: 0.0 };
-    velocityUniforms['uFusionPressure'] = { value: 0.0 };
-    velocityUniforms['uFusionSourceIds'] = { value: null };
-    velocityUniforms['uFusionSourceCount'] = { value: 0.0 };
-    velocityUniforms['uHaloGM'] = { value: 0.0 };
-    velocityUniforms['uHaloCount'] = { value: 0.0 };
-    // Set to 1.0 by the app when the two collision black holes get close
-    // enough that their halos coalesce; reset by the next restart
-    velocityUniforms['uHalosMerged'] = { value: 0.0 };
-    velocityUniforms['uHaloRMax'] = { value: controller.radius * HALO_RMAX_FACTOR };
-    velocityUniforms['uHaloProfile'] = { value: buildHaloTexture(controller.radius) };
-    // Every mode runs the gas model now: galaxy modes flag gas clouds, the
-    // universe flags intergalactic gas (same sticky physics at Mly scale)
-    velocityUniforms['uGasMode'] = { value: 1.0 };
-    // Universe mode caps the per-pair pull (particles are whole galaxies, a
-    // close pair is a merger): the flat force out to ~sqrt(gravity) units is
-    // what drives the clustering into groups and filaments. 0 disables it.
-    velocityUniforms['uPairForceCap'] = { value: type === SIMULATION_TYPE.UNIVERSE ? 1.0 : 0.0 };
-
-    const positionUniforms = positionVariable.material.uniforms;
-    positionUniforms['uFusionAgeStep'] = { value: 0.0 };
-    positionUniforms['uFusionDurationMyr'] = { value: controller.fusionFeedbackDurationMyr ?? 30 };
-
-    const error = gpuCompute.init();
-    if (error !== null) {
-        console.error(error);
-    }
+    const particleMetadataData = createParticleMetadataData(
+        dtPosition.image.data,
+        controller.blackHoleForce
+    );
+    const particleStateData = createParticleStateData(dtPosition.image.data);
+    const particleCount = dtPosition.image.data.length / 4;
+    const computation = createParticleGpuState(
+        renderer,
+        controller,
+        textureSize,
+        dtPosition.image.data,
+        dtVelocity.image.data,
+        particleMetadataData,
+        particleStateData,
+        particleCount
+    );
 
     // Particle count captured at creation: the "Number of stars" slider changes
     // the controller immediately but only takes effect after a restart.
@@ -94,16 +178,78 @@ export function createComputation(renderer, controller, quality) {
     // stepSemiImplicit); 0 means no accumulation is in progress. chunkBudget
     // is the live tile size, servo-adjusted by the app from the measured
     // frame time so the camera keeps its frame rate on any GPU.
-    return {
-        gpuCompute,
-        positionVariable,
-        velocityVariable,
-        velocityUniforms,
-        particleCount: controller.numberOfStars,
-        textureSize,
+    Object.assign(computation, {
         chunkCursor: 0,
         chunkBudget: CHUNK_PAIR_BUDGET_MAX
+    });
+    computation.setParticleCount = (requestedCount) => {
+        if (!Number.isInteger(requestedCount) || requestedCount < computation.particleCount
+            || requestedCount > computation.capacity) {
+            throw new RangeError(`Active particle count must be between ${computation.particleCount} and ${computation.capacity}.`);
+        }
+        computation.particleCount = requestedCount;
+        controller.numberOfStars = requestedCount;
+        computation.velocityUniforms.uParticleCount.value = requestedCount;
+        computation.velocityUniforms.uActiveTextureSize.value = Math.ceil(Math.sqrt(requestedCount));
+        syncDynamicUniforms(computation, controller);
+        computation.onCapacityChange?.(computation);
     };
+    computation.growParticleStorage = (rendererRef, requestedCount, positions, velocities, metadata, state) => {
+        if (!Number.isInteger(requestedCount) || requestedCount <= computation.particleCount) {
+            throw new RangeError(`Growth count must exceed the active particle count: ${requestedCount}`);
+        }
+        if (positions.length < requestedCount * 4 || velocities.length < requestedCount * 4
+            || metadata.length < requestedCount * 4 || state.length < requestedCount * 4) {
+            throw new RangeError('Growth buffers do not contain all requested particle records.');
+        }
+        if (requestedCount <= computation.capacity) {
+            computation.setParticleCount(requestedCount);
+            return false;
+        }
+
+        const maxTextureSide = rendererRef.capabilities.maxTextureSize;
+        const maxMemorySide = Math.floor(
+            Math.sqrt(MAX_DYNAMIC_PARTICLE_GPU_BYTES / ESTIMATED_GPU_BYTES_PER_PARTICLE)
+        );
+        const maxSide = Math.min(maxTextureSide, maxMemorySide);
+        let nextSide = Math.ceil(Math.sqrt(Math.max(requestedCount, computation.capacity * 1.5)));
+        if (nextSide > maxSide) nextSide = Math.ceil(Math.sqrt(requestedCount));
+        if (nextSide > maxSide) {
+            throw new RangeError(
+                `Particle growth to ${requestedCount} exceeds the GPU safety limit ${maxSide * maxSide}.`
+            );
+        }
+        const nextCapacity = nextSide * nextSide;
+        const nextPositions = new Float32Array(nextCapacity * 4);
+        const nextVelocities = new Float32Array(nextCapacity * 4);
+        const nextMetadata = new Float32Array(nextCapacity * 4);
+        const nextParticleState = new Float32Array(nextCapacity * 4);
+        nextPositions.set(positions.subarray(0, requestedCount * 4));
+        nextVelocities.set(velocities.subarray(0, requestedCount * 4));
+        nextMetadata.set(metadata.subarray(0, requestedCount * 4));
+        nextParticleState.set(state.subarray(0, requestedCount * 4));
+
+        const previousDispose = computation.dispose;
+        const mergedHalos = computation.velocityUniforms.uHalosMerged.value;
+        const nextState = createParticleGpuState(
+            rendererRef,
+            controller,
+            nextSide,
+            nextPositions,
+            nextVelocities,
+            nextMetadata,
+            nextParticleState,
+            requestedCount
+        );
+        Object.assign(computation, nextState);
+        computation.chunkCursor = 0;
+        computation.chunkBudget = CHUNK_PAIR_BUDGET_MAX;
+        computation.velocityUniforms.uHalosMerged.value = mergedHalos;
+        computation.setParticleCount(requestedCount);
+        previousDispose();
+        return true;
+    };
+    return computation;
 }
 
 /**
@@ -122,6 +268,7 @@ export function syncDynamicUniforms(computation, controller) {
     uniforms['uStickyRadius'].value = controller.stickyRadius;
     uniforms['uGasPressure'].value = controller.gasPressure;
     uniforms['uFusionPressure'].value = controller.fusionPressure ?? 0;
+    uniforms['uElementPairForce'].value = controller.elementalPairForceEnabled === false ? 0 : 1;
     // One halo per galaxy: single galaxy mode has one at the origin, collision
     // mode one per moving black hole. Halo mass is a multiple of its own
     // galaxy's luminous (particle) mass, so each collision galaxy gets the
@@ -136,6 +283,7 @@ export function syncDynamicUniforms(computation, controller) {
     const haloCount = type === SIMULATION_TYPE.GALAXY ? 1
         : type === SIMULATION_TYPE.GALAXY_COLLISION ? 2 : 0;
     uniforms['uHaloCount'].value = haloCount;
+    uniforms['uHaloMergeRadius'].value = controller.radius * HALO_MERGE_RADIUS_FACTOR;
     uniforms['uHaloGM'].value = haloCount > 0
         ? controller.gravity * controller.haloMassFactor * computation.particleCount / haloCount
         : 0.0;

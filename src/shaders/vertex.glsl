@@ -4,6 +4,8 @@
 // Declare uniforms for texture samplers
 uniform sampler2D texturePosition;
 uniform sampler2D textureVelocity;
+uniform sampler2D uCausalGasDensity;
+uniform sampler2D uParticleMetadata;
 
 // Declare uniforms for camera parameters and particle count
 uniform float cameraConstant;
@@ -16,6 +18,9 @@ uniform float uLuminosity;
 uniform float uHideDarkMatter;
 // 1.0 in galaxy modes (position w flags gas), 0.0 in universe mode (position w flags dark matter)
 uniform float uGasMode;
+uniform float uCausalGas;
+uniform float uCausalGasSmoothingLength;
+uniform float uElementParticles;
 // World-space particle size; 0.0 falls back to 1-pixel points
 uniform float uParticleSize;
 // Gas rendering: overall gas glow strength and the neighbor count at which
@@ -50,6 +55,17 @@ uniform vec3 uGasDenseColor;
 // Declare varying variable for color
 varying vec4 vColor;
 
+vec3 elementColor(float atomicNumber) {
+    float hue = fract((atomicNumber - 2.0) * 0.61803398875) * 6.0;
+    float chroma = 1.0;
+    float x = chroma * (1.0 - abs(mod(hue, 2.0) - 1.0));
+    if (hue < 1.0) return vec3(chroma, x, 0.0);
+    if (hue < 2.0) return vec3(x, chroma, 0.0);
+    if (hue < 3.0) return vec3(0.0, chroma, x);
+    if (hue < 4.0) return vec3(0.0, x, chroma);
+    if (hue < 5.0) return vec3(x, 0.0, chroma);
+    return vec3(chroma, 0.0, x);
+}
 
 // Normalize an acceleration value to a range of 0 to 1
 float normalized(float acc){
@@ -66,10 +82,27 @@ void main() {
     vec4 velTemp = texture2D( textureVelocity, uv );
     vec3 vel = velTemp.xyz;
     float acc = velTemp.w;
+    vec4 particleMetadata = vec4(0.0);
+    if (uElementParticles > 0.5) {
+        particleMetadata = texture2D(uParticleMetadata, uv);
+        if (particleMetadata.a < 0.5) {
+            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+            gl_PointSize = 1.0;
+            vColor = vec4(0.0);
+            return;
+        }
+    }
+    float elementNumber = particleMetadata.r;
+    bool isCausalHalo = hideDarkMatter > 2.5;
 
     // In galaxy modes the position w component flags gas particles (1.0)
     // and black holes (2.0, rendered like stars)
     bool isGas = uGasMode > 0.5 && hideDarkMatter > 0.5 && hideDarkMatter < 1.5;
+    if (isGas && uCausalGas > 0.5) {
+        float density = texture2D(uCausalGasDensity, uv).r;
+        acc = density * 3.14159265358979323846
+            * pow(uCausalGasSmoothingLength, 3.0);
+    }
 
     // Particles excluded from the current render pass are moved outside the
     // clip volume. Gas and non-gas particles use their respective fluid
@@ -113,6 +146,7 @@ void main() {
             pointSize = uParticleSize * cameraConstant / ( - mvPosition.z );
         }
     }
+    if ( isCausalHalo ) pointSize *= 0.65;
 
     // Fill-rate guard: a splat close to the camera projects to a huge screen
     // disc, and with additive blending a handful of those cover the viewport
@@ -183,6 +217,8 @@ void main() {
     } else {
         finalColor = mix(uStarLowColor, uStarHighColor, starRamp);
     }
+    if (elementNumber >= 2.0) finalColor = elementColor(elementNumber);
+    if ( isCausalHalo ) finalColor *= 0.12;
 
 
     // Set the color of the particle

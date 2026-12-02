@@ -104,7 +104,10 @@ export function makeDisk(count, blackHoleMass, includeHalo, controller) {
         // (GM * R / (R^2 + s^2)^1.5), which vanishes at R = 0 instead of diverging.
         accel += G * blackHoleMass * R / Math.pow(R * R + softeningSq, 1.5);
         if (haloGM > 0) {
-            accel += haloGM * einastoMassFraction(R, haloRs, EINASTO_ALPHA) / (R * R + softeningSq);
+            const enclosedFraction = controller.causalHaloProfile
+                ? controller.causalHaloProfile.massFractionWithin(R)
+                : einastoMassFraction(R, haloRs, EINASTO_ALPHA);
+            accel += haloGM * enclosedFraction / (R * R + softeningSq);
         }
         accel = Math.max(accel, 0);
 

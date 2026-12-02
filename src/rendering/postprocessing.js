@@ -1,14 +1,16 @@
 import * as THREE from 'three';
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer';
+import { ClearPass } from 'three/examples/jsm/postprocessing/ClearPass';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass';
 import { SavePass } from 'three/examples/jsm/postprocessing/SavePass';
 import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass';
 import { BlendShader } from 'three/examples/jsm/shaders/BlendShader';
 import { CopyShader } from 'three/examples/jsm/shaders/CopyShader';
+import { ToneMapAndGasShader } from './toneMapGasShader.js';
 
 /**
- * Post-processing pipeline: RenderPass -> ToneMapPass -> GasCompositePass ->
+ * Post-processing pipeline: RenderPass/ClearPass -> ToneMapAndGasComposite ->
  * UnrealBloomPass -> BlendPass (motion blur) -> SavePass -> CopyShader output.
  *
  * The composer accumulates into a half-float (HDR) target: the additive star
@@ -47,70 +49,17 @@ blendPass.uniforms['mixRatio'].value = 0.5;
 const outputPass = new ShaderPass(CopyShader);
 outputPass.renderToScreen = true;
 
-// Tone maps the HDR star render (Reinhard on the luminance, hue-preserving):
-// dense regions compress toward white smoothly instead of clipping channel by
-// channel, so light star colors keep their tint in the core while raising the
-// luminosity still brings out the dark end of the ramp
-const ToneMapShader = {
-    uniforms: {
-        'tDiffuse': { value: null }
-    },
-    vertexShader: /* glsl */`
-        varying vec2 vUv;
-        void main() {
-            vUv = uv;
-            gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 );
-        }`,
-    fragmentShader: /* glsl */`
-        uniform sampler2D tDiffuse;
-        varying vec2 vUv;
-        void main() {
-            vec4 color = texture2D( tDiffuse, vUv );
-            float lum = dot( color.rgb, vec3( 0.2126, 0.7152, 0.0722 ) );
-            gl_FragColor = vec4( color.rgb / ( 1.0 + lum ), color.a );
-        }`
-};
-
-// Additively composites the denoised fluid gas layer (see rendering/gasFluid.js)
-// under the star render, before bloom so the gas glows too
-const GasCompositeShader = {
-    uniforms: {
-        'tDiffuse': { value: null },
-        'tGas': { value: null },
-        'uIntensity': { value: 1.0 }
-    },
-    vertexShader: /* glsl */`
-        varying vec2 vUv;
-        void main() {
-            vUv = uv;
-            gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 );
-        }`,
-    fragmentShader: /* glsl */`
-        uniform sampler2D tDiffuse;
-        uniform sampler2D tGas;
-        uniform float uIntensity;
-        varying vec2 vUv;
-        void main() {
-            // The gas layer is HDR (additive accumulation of thousands of
-            // particles reaches values far above 1 in the core). Reinhard
-            // tone mapping on the LUMINANCE compresses it into displayable
-            // range while preserving the hue, so dense cores stay saturated
-            // orange instead of blowing out to pure white. uIntensity acts
-            // as exposure.
-            vec3 gas = texture2D( tGas, vUv ).rgb * uIntensity;
-            float lum = dot( gas, vec3( 0.2126, 0.7152, 0.0722 ) );
-            gas *= 1.0 / ( 1.0 + lum );
-            gl_FragColor = texture2D( tDiffuse, vUv ) + vec4( gas, 0.0 );
-        }`
-};
+const motionBlurState = new WeakMap();
 
 /**
  * Build the effect composer for a fresh scene/camera.
  *
- * @returns {{composer, bloomPass, gasCompositePass}}
+ * @returns {{composer, bloomPass, gasCompositePass, renderScenePass, clearPass}}
  */
 export function createComposer(renderer, scene, camera, bloomStrength) {
     const renderScene = new RenderPass(scene, camera);
+    const clearScene = new ClearPass(new THREE.Color(0x000000), 0);
+    clearScene.enabled = false;
 
     const bloomPass = new UnrealBloomPass(
         new THREE.Vector2(window.innerWidth, window.innerHeight),
@@ -120,10 +69,7 @@ export function createComposer(renderer, scene, camera, bloomStrength) {
     );
     bloomPass.strength = bloomStrength;
 
-    const toneMapPass = new ShaderPass(ToneMapShader);
-
-    const gasCompositePass = new ShaderPass(GasCompositeShader);
-    gasCompositePass.enabled = false;
+    const gasCompositePass = new ShaderPass(ToneMapAndGasShader);
 
     // Half-float target so the additive star accumulation keeps its dynamic
     // range until the tone map pass (the default composer target is 8-bit and
@@ -139,13 +85,20 @@ export function createComposer(renderer, scene, camera, bloomStrength) {
 
     const composer = new EffectComposer(renderer, hdrTarget);
     composer.addPass(renderScene);
-    composer.addPass(toneMapPass);
+    composer.addPass(clearScene);
     composer.addPass(gasCompositePass);
     composer.addPass(bloomPass);
     composer.addPass(blendPass);
     composer.addPass(savePass);
     composer.addPass(outputPass);
-    return { composer, bloomPass, gasCompositePass };
+    motionBlurState.set(composer, undefined);
+    return {
+        composer,
+        bloomPass,
+        gasCompositePass,
+        renderScenePass: renderScene,
+        clearPass: clearScene
+    };
 }
 
 /**
@@ -154,12 +107,15 @@ export function createComposer(renderer, scene, camera, bloomStrength) {
  * to the screen.
  */
 export function updateMotionBlurPasses(composer, enabled) {
+    const nextState = Boolean(enabled);
+    if (motionBlurState.get(composer) === nextState) return;
     composer.removePass(blendPass);
     composer.removePass(savePass);
     composer.removePass(outputPass);
-    if (enabled) {
+    if (nextState) {
         composer.addPass(blendPass);
         composer.addPass(savePass);
         composer.addPass(outputPass);
     }
+    motionBlurState.set(composer, nextState);
 }

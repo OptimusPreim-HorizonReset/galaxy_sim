@@ -1,5 +1,4 @@
 import { QUALITY } from '../config/constants.js';
-import { app } from '../app.js';
 import { startAmbience } from '../audio/ambience.js';
 import { applyLiquidGlass } from './liquidGlass.js';
 
@@ -11,13 +10,34 @@ import { applyLiquidGlass } from './liquidGlass.js';
  * sweeping across the backdrop while the user scrolls.
  */
 export function initLandingScreen() {
-    const start = (quality) => {
+    const choiceButtons = [
+        document.getElementById('choice1'),
+        document.getElementById('choice2')
+    ];
+    let startPending = false;
+    const start = async (quality) => {
+        if (startPending) return;
+        startPending = true;
+        choiceButtons.forEach((button) => { button.disabled = true; });
+        let appModule;
+        try {
+            appModule = await import('../app.js');
+        } catch (error) {
+            console.error('Failed to load the simulation module:', error);
+            const alert = document.createElement('p');
+            alert.setAttribute('role', 'alert');
+            alert.textContent = 'The simulation could not be loaded. Please reload and try again.';
+            document.querySelector('.choose-title').after(alert);
+            startPending = false;
+            choiceButtons.forEach((button) => { button.disabled = false; });
+            return;
+        }
         document.getElementById('main-container').remove();
         startAmbience();
-        app.start(quality);
+        appModule.app.start(quality);
     };
-    document.getElementById('choice1').addEventListener('click', () => start(QUALITY.NORMAL));
-    document.getElementById('choice2').addEventListener('click', () => start(QUALITY.EXPERIMENTAL));
+    choiceButtons[0].addEventListener('click', () => start(QUALITY.NORMAL));
+    choiceButtons[1].addEventListener('click', () => start(QUALITY.EXPERIMENTAL));
 
     const container = document.getElementById('main-container');
 

@@ -20,8 +20,12 @@ import { createEnvironment } from './rendering/environment.js';
 import { GasFluid } from './rendering/gasFluid.js';
 import { createComposer, updateMotionBlurPasses } from './rendering/postprocessing.js';
 import { createComputation, stepSemiImplicit, syncDynamicUniforms } from './simulation/gpuComputation.js';
-import { createParticles, getCameraConstant } from './simulation/particles.js';
+import { createCausalComputation } from './simulation/causalGravityApp.js';
+import { HaloAnchorSummary } from './simulation/haloAnchorSummary.js';
+import { createParticles, getCameraConstant, resizeParticleGeometry } from './simulation/particles.js';
+import { PerformanceMetrics, WebGLTimerQueries } from './simulation/performanceMetrics.js';
 import { StarFormationSystem } from './simulation/starFormation.js';
+import { WebGL2PixelReadback } from './simulation/webgl2PixelReadback.js';
 import { createGUI } from './ui/gui.js';
 
 /**
@@ -43,6 +47,15 @@ class GalaxyApp {
         this.showStats = true;
         this.running = false;
         this.nextPhysicsTime = 0;
+        this.showPerformanceMetrics = false;
+        this.performanceMetrics = new PerformanceMetrics();
+        this.performanceGpuTimer = null;
+        this.lastMetricsFrame = null;
+        this.lastMetricsDisplayUpdate = 0;
+        this.haloAnchorSummary = null;
+        this.haloAnchorReadback = null;
+        this.haloReadbackRequestedAt = 0;
+        this.lastHaloReadbackLatencyMs = 0;
     }
 
     /**
@@ -102,6 +115,12 @@ class GalaxyApp {
         this.renderer.setPixelRatio(window.devicePixelRatio);
         this.renderer.setSize(window.innerWidth, window.innerHeight);
         this.container.appendChild(this.renderer.domElement);
+        this.performanceMetrics.clear();
+        this.performanceMetrics.enabled = this.showPerformanceMetrics;
+        this.performanceGpuTimer = new WebGLTimerQueries(this.renderer, this.performanceMetrics);
+        this.lastMetricsFrame = null;
+        this.lastMetricsDisplayUpdate = 0;
+        if (import.meta.env.DEV) window.__GALAXY_PERF__ = this.performanceMetrics;
 
         this.controls = new OrbitControls(this.camera, this.renderer.domElement);
         if (cameraTarget) this.controls.target.copy(cameraTarget);
@@ -109,9 +128,20 @@ class GalaxyApp {
         this.controls.autoRotate = this.autoRotation;
         if (type === SIMULATION_TYPE.UNIVERSE) this.controls.autoRotateSpeed = -1.0;
 
-        this.computation = createComputation(this.renderer, controller, this.quality);
+        this.computation = controller.gravityModel === 'causal'
+            ? createCausalComputation(this.renderer, controller)
+            : createComputation(this.renderer, controller, this.quality);
+        this.haloAnchorSummary = null;
+        this.haloAnchorReadback?.dispose();
+        this.haloAnchorReadback = null;
+        if (!this.computation.causal
+            && type === SIMULATION_TYPE.GALAXY_COLLISION
+            && this.renderer.capabilities.isWebGL2) {
+            this.haloAnchorSummary = new HaloAnchorSummary(this.renderer);
+            this.haloAnchorReadback = new WebGL2PixelReadback(this.renderer);
+        }
         this.starFormation = new StarFormationSystem();
-        this.starFormation.bindComputation(this.computation);
+        this.starFormation?.bindComputation(this.computation);
         // Fresh computation, fresh servo: skip the compile/seed stutter and
         // forget the previous simulation's frame-time history
         this.servoWarmup = 0;
@@ -143,22 +173,72 @@ class GalaxyApp {
             + 'pointer-events:none;user-select:none;text-shadow:0 1px 2px rgba(0,0,0,0.8);';
         this.container.appendChild(this.cameraDebug);
 
+        this.performanceDisplay = document.createElement('pre');
+        this.performanceDisplay.style.cssText = 'position:fixed;right:8px;top:8px;z-index:120;'
+            + 'margin:0;padding:8px;background:rgba(0,0,0,0.72);color:#b9f6ca;'
+            + 'font:11px/1.45 monospace;pointer-events:none;white-space:pre;';
+        this.performanceDisplay.hidden = !this.showPerformanceMetrics;
+        this.container.appendChild(this.performanceDisplay);
+
         this.gui = createGUI(this);
 
-        const { particles, geometry, material, uniforms } = createParticles(controller, this.camera);
+        const { particles, geometry, material, uniforms } = createParticles(
+            controller, this.camera, this.computation
+        );
         this.particles = particles;
         this.geometry = geometry;
         this.material = material;
         this.particleUniforms = uniforms;
+        if (this.computation.causal) {
+            this.particleUniforms['texturePosition'].value = this.computation.positionTexture;
+            this.particleUniforms['textureVelocity'].value = this.computation.velocityTexture;
+            this.particleUniforms['uCausalGasDensity'].value = this.computation.gasDensityTexture;
+            this.particleUniforms['uCausalGas'].value = this.computation.causalSimulation.gasEnabled ? 1 : 0;
+            this.particleUniforms['uCausalGasSmoothingLength'].value = this.computation.causalSimulation.gasSmoothingLength;
+            this.particleUniforms['uParticleMetadata'].value = this.computation.particleMetadataTexture;
+            this.particleUniforms['uElementParticles'].value = 1;
+        } else {
+            this.particleUniforms['uParticleMetadata'].value = this.computation.particleMetadataTexture;
+            this.particleUniforms['uElementParticles'].value = 1;
+        }
+        this.computation.onCapacityChange = (nextComputation) => {
+            resizeParticleGeometry(
+                this.geometry,
+                nextComputation.particleCount,
+                nextComputation.textureSize
+            );
+            this.particleUniforms['particlesCount'].value = nextComputation.particleCount;
+            if (nextComputation.causal) {
+                this.particleUniforms['texturePosition'].value = nextComputation.positionTexture;
+                this.particleUniforms['textureVelocity'].value = nextComputation.velocityTexture;
+                this.particleUniforms['uCausalGasDensity'].value = nextComputation.gasDensityTexture;
+            } else {
+                this.particleUniforms['texturePosition'].value = nextComputation.gpuCompute
+                    .getCurrentRenderTarget(nextComputation.positionVariable).texture;
+                this.particleUniforms['textureVelocity'].value = nextComputation.gpuCompute
+                    .getCurrentRenderTarget(nextComputation.velocityVariable).texture;
+            }
+            this.particleUniforms['uParticleMetadata'].value = nextComputation.particleMetadataTexture;
+            this.starFormation?.bindComputation(nextComputation);
+        };
         this.scene.add(this.particles);
 
         this.syncUniforms();
 
-        const { composer, bloomPass, gasCompositePass } = createComposer(this.renderer, this.scene, this.camera, this.bloom.strength);
+        const {
+            composer,
+            bloomPass,
+            gasCompositePass,
+            renderScenePass,
+            clearPass
+        } = createComposer(this.renderer, this.scene, this.camera, this.bloom.strength);
         this.composer = composer;
         this.bloomPass = bloomPass;
         this.gasCompositePass = gasCompositePass;
+        this.renderScenePass = renderScenePass;
+        this.clearPass = clearPass;
         this.gasFluid = new GasFluid(window.innerWidth, window.innerHeight);
+        this.gasCompositePass.uniforms['tGas'].value = this.gasFluid.texture;
     }
 
     /**
@@ -166,6 +246,13 @@ class GalaxyApp {
      */
     teardown() {
         this.starFormation?.dispose();
+        this.performanceGpuTimer?.dispose();
+        this.performanceGpuTimer = null;
+        this.haloAnchorReadback?.dispose();
+        this.haloAnchorReadback = null;
+        this.haloAnchorSummary?.dispose();
+        this.haloAnchorSummary = null;
+        this.computation?.dispose?.();
         this.gasFluid.dispose();
         this.environment.dispose();
         this.scene.remove(this.particles);
@@ -238,6 +325,10 @@ class GalaxyApp {
      * Push the GUI-adjustable physics parameters into the compute shader.
      */
     syncUniforms() {
+        if (this.computation?.causal) {
+            this.computation.syncController(this.effectController);
+            return;
+        }
         syncDynamicUniforms(this.computation, this.effectController);
     }
 
@@ -269,26 +360,83 @@ class GalaxyApp {
      * the default orbit target: no readback needed.
      */
     trackHaloAnchors() {
-        if (!this.renderer.capabilities.isWebGL2) return;
+        this.lastHaloReadbackMs = 0;
+        if (this.computation.causal || !this.renderer.capabilities.isWebGL2) return;
         const uniforms = this.computation.velocityUniforms;
         if (uniforms['uHaloCount'].value < 2 || uniforms['uHaloGM'].value <= 0) return;
-        const { gpuCompute, positionVariable } = this.computation;
-        const pixels = new Float32Array(8);
-        this.renderer.readRenderTargetPixels(gpuCompute.getCurrentRenderTarget(positionVariable), 0, 0, 2, 1, pixels);
-        if (!this.halosMerged) {
-            const dx = pixels[0] - pixels[4];
-            const dy = pixels[1] - pixels[5];
-            const dz = pixels[2] - pixels[6];
-            const threshold = this.effectController.radius * HALO_MERGE_RADIUS_FACTOR;
-            if (dx * dx + dy * dy + dz * dz < threshold * threshold) {
-                this.halosMerged = true;
-                uniforms['uHalosMerged'].value = 1.0;
+        if (this.haloAnchorSummary && this.haloAnchorReadback) {
+            if (this.haloAnchorReadback.pending) return;
+            const start = this.performanceMetrics.enabled ? performance.now() : 0;
+            if (this.performanceMetrics.enabled) this.performanceGpuTimer.begin('haloSummary');
+            let summaryTarget;
+            try {
+                const { gpuCompute, positionVariable, textureSize } = this.computation;
+                const positionTexture = gpuCompute.getCurrentRenderTarget(positionVariable).texture;
+                summaryTarget = this.haloAnchorSummary.compute(
+                    positionTexture,
+                    textureSize,
+                    this.effectController.radius * HALO_MERGE_RADIUS_FACTOR
+                );
+            } finally {
+                if (this.performanceMetrics.enabled) this.performanceGpuTimer.end();
             }
+            if (this.performanceMetrics.enabled) {
+                this.performanceMetrics.record('haloSummarySubmitCpuMs', performance.now() - start);
+            }
+            this.haloAnchorReadback.start(summaryTarget, 1, 1, summaryTarget.texture.type);
+            this.haloReadbackRequestedAt = performance.now();
+            return;
         }
-        // Camera follow: center of the anchors (midpoint of the two halos)
-        const cx = 0.5 * (pixels[0] + pixels[4]);
-        const cy = 0.5 * (pixels[1] + pixels[5]);
-        const cz = 0.5 * (pixels[2] + pixels[6]);
+
+        if (!this.haloAnchorSummary || !this.haloAnchorReadback) {
+            const { gpuCompute, positionVariable } = this.computation;
+            const pixels = new Float32Array(8);
+            this.renderer.readRenderTargetPixels(
+                gpuCompute.getCurrentRenderTarget(positionVariable), 0, 0, 2, 1, pixels
+            );
+            if (!this.halosMerged) {
+                const dx = pixels[0] - pixels[4];
+                const dy = pixels[1] - pixels[5];
+                const dz = pixels[2] - pixels[6];
+                const threshold = this.effectController.radius * HALO_MERGE_RADIUS_FACTOR;
+                if (dx * dx + dy * dy + dz * dz < threshold * threshold) {
+                    this.halosMerged = true;
+                    uniforms['uHalosMerged'].value = 1.0;
+                }
+            }
+            this.applyHaloAnchorCenter(pixels[0] + pixels[4], pixels[1] + pixels[5], pixels[2] + pixels[6]);
+            return;
+        }
+    }
+
+    pollHaloAnchorReadback() {
+        if (!this.haloAnchorReadback?.pending) return;
+        const readbackStart = this.performanceMetrics.enabled ? performance.now() : 0;
+        const summary = this.haloAnchorReadback.poll();
+        if (this.performanceMetrics.enabled) {
+            this.performanceMetrics.record('haloReadbackCpuMs', performance.now() - readbackStart);
+        }
+        if (!summary) return;
+        this.lastHaloReadbackLatencyMs = performance.now() - this.haloReadbackRequestedAt;
+        if (this.performanceMetrics.enabled) {
+            this.performanceMetrics.record('haloReadbackLatencyMs', this.lastHaloReadbackLatencyMs);
+        }
+        this.lastHaloReadbackLatencyMs = 0;
+        this.applyHaloAnchorSummary(summary);
+    }
+
+    applyHaloAnchorSummary(summary) {
+        if (!this.halosMerged && summary[3] > 0.5) {
+            this.halosMerged = true;
+            this.computation.velocityUniforms['uHalosMerged'].value = 1.0;
+        }
+        this.applyHaloAnchorCenter(summary[0] * 2, summary[1] * 2, summary[2] * 2);
+    }
+
+    applyHaloAnchorCenter(sumX, sumY, sumZ) {
+        const cx = 0.5 * sumX;
+        const cy = 0.5 * sumY;
+        const cz = 0.5 * sumZ;
         if (this.trackedCenter) {
             const delta = new THREE.Vector3(cx, cy, cz).sub(this.trackedCenter);
             this.camera.position.add(delta);
@@ -307,8 +455,48 @@ class GalaxyApp {
     };
 
     render() {
+        const diagnosticsEnabled = this.performanceMetrics.enabled;
+        const frameStart = diagnosticsEnabled ? performance.now() : 0;
+        this.performanceGpuTimer?.poll();
+        this.pollHaloAnchorReadback();
+        if (diagnosticsEnabled) {
+            if (this.lastMetricsFrame !== null) {
+                this.performanceMetrics.record('frameIntervalMs', frameStart - this.lastMetricsFrame);
+            }
+            this.lastMetricsFrame = frameStart;
+        }
         const controller = this.effectController;
         this.environment.update(performance.now() / 1000);
+        if (this.starFormation?.hasPendingReadback) {
+            const starFormationStart = this.performanceMetrics.enabled ? performance.now() : 0;
+            this.starFormation.update(this.renderer, this.computation, controller, this.simulatedMyr);
+            if (this.performanceMetrics.enabled) {
+                this.performanceMetrics.record(
+                    'starFormationPollCpuMs',
+                    performance.now() - starFormationStart
+                );
+                if (this.starFormation.lastGasMergeScanMs > 0) {
+                    this.performanceMetrics.record(
+                        'gasMergeCpuMs',
+                        this.starFormation.lastGasMergeScanMs
+                    );
+                }
+                if (this.starFormation.lastReadbackMs > 0) {
+                    this.performanceMetrics.record(
+                        'particleReadbackCpuMs',
+                        this.starFormation.lastReadbackMs
+                    );
+                }
+                if (this.starFormation.lastReadbackLatencyMs > 0) {
+                    this.performanceMetrics.record(
+                        'particleReadbackLatencyMs',
+                        this.starFormation.lastReadbackLatencyMs
+                    );
+                }
+            }
+            this.starFormation.lastReadbackLatencyMs = 0;
+            this.starFormation.lastGasMergeScanMs = 0;
+        }
         if (!this.paused) {
             const now = performance.now();
             // Frame-time servo for the physics tile size: when the smoothed
@@ -364,7 +552,10 @@ class GalaxyApp {
             // the next measured delta samples the render-only frame cost
             // (at vsync rates physics otherwise runs every single frame)
             const probeFrame = this.servoWarmup % 90 === 0;
-            if ((inProgress || now >= this.nextPhysicsTime) && !probeFrame) {
+            if ((inProgress || now >= this.nextPhysicsTime)
+                && !probeFrame
+                && !this.starFormation?.hasPendingReadback
+                && !this.haloAnchorReadback?.pending) {
                 if (!inProgress) {
                     // Keep a fixed wall-clock physics cadence; if we fell
                     // behind by more than one interval (hidden tab, pause,
@@ -373,10 +564,30 @@ class GalaxyApp {
                     this.nextPhysicsTime = Math.max(this.nextPhysicsTime + PHYSICS_INTERVAL_MS, now);
                 }
                 this.physicsDrewLastFrame = true;
-                if (stepSemiImplicit(this.computation)) {
-                    const { gpuCompute, positionVariable, velocityVariable } = this.computation;
-                    this.particleUniforms['texturePosition'].value = gpuCompute.getCurrentRenderTarget(positionVariable).texture;
-                    this.particleUniforms['textureVelocity'].value = gpuCompute.getCurrentRenderTarget(velocityVariable).texture;
+                const physicsStart = diagnosticsEnabled ? performance.now() : 0;
+                if (diagnosticsEnabled) this.performanceGpuTimer.begin('physics');
+                let completed;
+                try {
+                    completed = this.computation.causal
+                        ? this.computation.step()
+                        : stepSemiImplicit(this.computation);
+                } finally {
+                    if (diagnosticsEnabled) this.performanceGpuTimer.end();
+                }
+                if (diagnosticsEnabled) {
+                    this.performanceMetrics.record('physicsSubmitCpuMs', performance.now() - physicsStart);
+                }
+                if (completed) {
+                    if (this.computation.causal) {
+                        this.particleUniforms['texturePosition'].value = this.computation.positionTexture;
+                        this.particleUniforms['textureVelocity'].value = this.computation.velocityTexture;
+                        this.particleUniforms['uCausalGasDensity'].value = this.computation.gasDensityTexture;
+                    } else {
+                        const { gpuCompute, positionVariable, velocityVariable } = this.computation;
+                        this.particleUniforms['texturePosition'].value = gpuCompute.getCurrentRenderTarget(positionVariable).texture;
+                        this.particleUniforms['textureVelocity'].value = gpuCompute.getCurrentRenderTarget(velocityVariable).texture;
+                        this.particleUniforms['uParticleMetadata'].value = this.computation.particleMetadataTexture;
+                    }
                     this.trackHaloAnchors();
                     // Advance the simulated-time counter by this step's worth
                     // of megayears (the calibration reads timeStep as Myr per
@@ -384,8 +595,38 @@ class GalaxyApp {
                     const myrPerSec = Number(controller.typeOfSimulation) === SIMULATION_TYPE.UNIVERSE
                         ? universeTimeStepToMyrPerSec(controller.timeStep)
                         : timeStepToMyrPerSec(controller.timeStep);
-                    this.simulatedMyr += myrPerSec * (PHYSICS_INTERVAL_MS / 1000);
-                    this.starFormation.update(this.renderer, this.computation, controller, this.simulatedMyr);
+                    this.simulatedMyr += this.computation.causal
+                        ? this.computation.causalSimulation.lastStepMyr
+                        : myrPerSec * (PHYSICS_INTERVAL_MS / 1000);
+                    const starFormationStart = diagnosticsEnabled ? performance.now() : 0;
+                    this.starFormation?.update(this.renderer, this.computation, controller, this.simulatedMyr);
+                    if (diagnosticsEnabled && this.starFormation) {
+                        this.performanceMetrics.record(
+                            'starFormationCpuMs',
+                            performance.now() - starFormationStart
+                        );
+                        if (this.starFormation.lastGasMergeScanMs > 0) {
+                            this.performanceMetrics.record(
+                                'gasMergeCpuMs',
+                                this.starFormation.lastGasMergeScanMs
+                            );
+                        }
+                        if (this.starFormation.lastReadbackMs > 0) {
+                            this.performanceMetrics.record(
+                                'particleReadbackCpuMs',
+                                this.starFormation.lastReadbackMs
+                            );
+                        }
+                        if (this.starFormation.lastReadbackLatencyMs > 0) {
+                            this.performanceMetrics.record(
+                                'particleReadbackLatencyMs',
+                                this.starFormation.lastReadbackLatencyMs
+                            );
+                            this.starFormation.lastReadbackLatencyMs = 0;
+                        }
+                        this.starFormation.lastReadbackMs = 0;
+                        this.starFormation.lastGasMergeScanMs = 0;
+                    }
                 }
             }
             this.particleUniforms['uMaxAccelerationColor'].value = controller.maxAccelerationColor;
@@ -399,19 +640,33 @@ class GalaxyApp {
         const gasInFluid = controller.gasFluid && !controller.hideDarkMatter;
         const starInFluid = controller.starFluid;
         const fluidOn = gasInFluid || starInFluid;
+        const allParticlesInFluid = gasInFluid && starInFluid;
         this.particleUniforms['uGasFluidOn'].value = gasInFluid ? 1.0 : 0.0;
         this.particleUniforms['uStarFluid'].value = starInFluid ? 1.0 : 0.0;
         if (fluidOn) {
             this.environment.setVisible(false);
-            this.gasFluid.update(this.renderer, this.scene, this.camera, this.particleUniforms);
+            const fluidStart = diagnosticsEnabled ? performance.now() : 0;
+            if (diagnosticsEnabled) this.performanceGpuTimer.begin('fluid');
+            try {
+                this.gasFluid.update(this.renderer, this.scene, this.camera, this.particleUniforms);
+            } finally {
+                if (diagnosticsEnabled) this.performanceGpuTimer.end();
+            }
+            if (diagnosticsEnabled) {
+                this.performanceMetrics.record('fluidSubmitCpuMs', performance.now() - fluidStart);
+            }
             this.environment.setVisible(!this.hideEnvironment);
             this.particleUniforms['uRenderPass'].value = 1.0;
             this.gasCompositePass.uniforms['tGas'].value = this.gasFluid.texture;
             this.gasCompositePass.uniforms['uIntensity'].value = controller.gasFluidIntensity;
+            this.gasCompositePass.uniforms['uGasEnabled'].value = 1.0;
         } else {
             this.particleUniforms['uRenderPass'].value = 0.0;
+            this.gasCompositePass.uniforms['uGasEnabled'].value = 0.0;
         }
-        this.gasCompositePass.enabled = fluidOn;
+        const emptyMainScene = fluidOn && allParticlesInFluid && this.hideEnvironment;
+        this.renderScenePass.enabled = !emptyMainScene;
+        this.clearPass.enabled = emptyMainScene;
 
         updateMotionBlurPasses(this.composer, controller.motionBlur);
         this.particleUniforms['uLuminosity'].value = controller.luminosity;
@@ -425,7 +680,9 @@ class GalaxyApp {
         // Elapsed simulated time readout (top center), counting up in real
         // time; freezes while paused (the counter only advances with the
         // physics steps)
-        const timeText = `Simulation Time: ${formatSimulatedTime(this.simulatedMyr)}`;
+        const timeText = this.computation.causal
+            ? `Simulation Time: ${formatSimulatedTime(this.simulatedMyr)} · c=${this.computation.causalSimulation.lightSpeed.toFixed(0)} u/Myr · Δt=${this.computation.causalSimulation.lastStepMyr.toExponential(1)} Myr · CFL=${this.computation.causalSimulation.grid.courantNumber.toFixed(2)}`
+            : `Simulation Time: ${formatSimulatedTime(this.simulatedMyr)}`;
         if (timeText !== this.lastTimeRateText) {
             this.timeRateDisplay.textContent = timeText;
             this.lastTimeRateText = timeText;
@@ -438,7 +695,41 @@ class GalaxyApp {
         const camTgt = this.controls.target;
         this.cameraDebug.textContent = `cam x ${camPos.x.toFixed(1)}  y ${camPos.y.toFixed(1)}  z ${camPos.z.toFixed(1)}`
             + `  |  tgt x ${camTgt.x.toFixed(1)}  y ${camTgt.y.toFixed(1)}  z ${camTgt.z.toFixed(1)}`;
+        const composerStart = diagnosticsEnabled ? performance.now() : 0;
+        if (diagnosticsEnabled) this.performanceGpuTimer.begin('composer');
         this.composer.render();
+        if (diagnosticsEnabled) {
+            this.performanceGpuTimer.end();
+            this.performanceMetrics.record('composerSubmitCpuMs', performance.now() - composerStart);
+            this.performanceMetrics.record('frameCpuMs', performance.now() - frameStart);
+            this.performanceGpuTimer.poll();
+            if (performance.now() - this.lastMetricsDisplayUpdate >= 500) {
+                this.lastMetricsDisplayUpdate = performance.now();
+                this.updatePerformanceDisplay();
+            }
+        }
+    }
+
+    updatePerformanceDisplay() {
+        const snapshot = this.performanceMetrics.snapshot();
+        const lines = [
+            `samples: ${Object.values(snapshot.timings)[0]?.count ?? 0}`,
+            `frame p50/p95: ${this.formatTiming(snapshot.timings.frameIntervalMs)}`,
+            `physics CPU/GPU: ${this.formatTiming(snapshot.timings.physicsSubmitCpuMs)} / ${this.formatTiming(snapshot.timings.physicsGpuMs)}`,
+            `star scan CPU/poll/readback: ${this.formatTiming(snapshot.timings.starFormationCpuMs)} / ${this.formatTiming(snapshot.timings.starFormationPollCpuMs)} / ${this.formatTiming(snapshot.timings.particleReadbackCpuMs)}`,
+            `gas merger scan CPU: ${this.formatTiming(snapshot.timings.gasMergeCpuMs)}`,
+            `halo summary/readback: ${this.formatTiming(snapshot.timings.haloSummarySubmitCpuMs)} / ${this.formatTiming(snapshot.timings.haloReadbackLatencyMs)}`,
+            `fluid CPU/GPU: ${this.formatTiming(snapshot.timings.fluidSubmitCpuMs)} / ${this.formatTiming(snapshot.timings.fluidGpuMs)}`,
+            `composer CPU/GPU: ${this.formatTiming(snapshot.timings.composerSubmitCpuMs)} / ${this.formatTiming(snapshot.timings.composerGpuMs)}`,
+            `timer queries: ${snapshot.gpuTimerSupported ? 'available' : 'unavailable'}`
+        ];
+        this.performanceDisplay.textContent = lines.join('\n');
+    }
+
+    formatTiming(summary) {
+        return summary
+            ? `${summary.p50.toFixed(1)}/${summary.p95.toFixed(1)} ms`
+            : 'n/a';
     }
 }
 
